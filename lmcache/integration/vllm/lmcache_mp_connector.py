@@ -73,6 +73,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
+from lmcache.integration.vllm.kv_cache_identity import get_kv_cache_format
 from lmcache.integration.vllm.lazy_offload_manager import LazyOffloadManager
 from lmcache.integration.vllm.lmcache_mp_metadata import (
     LMCacheMPConnectorMetadata,
@@ -155,8 +156,8 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 # Request-config key whose value becomes ``ObjectKeyIdentity.tags["revision"]``.
 # See ``get_request_tags`` in ``lmcache.v1.distributed.api``.
 _REVISION_TAG_KEY = "lmcache.tag.revision"
-
 _KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
+_KV_FORMAT_TAG_KEY = "lmcache.tag.kv_format"
 
 
 def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
@@ -737,6 +738,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
 
         assert vllm_config.kv_transfer_config is not None
+        enable_kv_dtype_isolation = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.enable_kv_dtype_isolation", False
+            )
+        )
+        if not isinstance(enable_kv_dtype_isolation, bool):
+            raise ValueError("lmcache.mp.enable_kv_dtype_isolation must be a boolean")
+        # The scheduler sends this identity with requests; workers use the
+        # same token when registering their layout, including after recovery.
+        self._kv_format = (
+            get_kv_cache_format(vllm_config) if enable_kv_dtype_isolation else ""
+        )
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
         self._save_decode_cache = vllm_config.kv_transfer_config.get_from_extra_config(
             "lmcache.mp.save_decode_cache", False
@@ -975,6 +988,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 parallel_strategy=parallel_strategy,
                 extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
+                cache_format=self._kv_format,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
@@ -2325,6 +2339,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
             self._apply_kv_dtype_tag(new_tracker)
+            self._apply_kv_format_tag(new_tracker)
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 
@@ -2375,6 +2390,24 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 dtype_tag,
             )
         configs[_KV_DTYPE_TAG_KEY] = dtype_tag
+        tracker.request_configs = configs
+
+    def _apply_kv_format_tag(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Bind each request to the engine's registered KV precision format."""
+        kv_format = getattr(self, "_kv_format", "")
+        if not kv_format:
+            return
+        configs = dict(getattr(tracker, "request_configs", None) or {})
+        configured = configs.get(_KV_FORMAT_TAG_KEY)
+        if configured is not None and configured != kv_format:
+            logger.warning(
+                "Request %s sets %s=%r, overriding it with the engine KV format %r",
+                tracker.request_id,
+                _KV_FORMAT_TAG_KEY,
+                configured,
+                kv_format,
+            )
+        configs[_KV_FORMAT_TAG_KEY] = kv_format
         tracker.request_configs = configs
 
     def _cleanup_request_tracker(self, request_id: str) -> None:
