@@ -551,7 +551,7 @@ class EncodedObjectKey:
 class ModuleMemoryCapacity:
     """One compartment's declared capacity: an L1 medium or an L2 adapter.
 
-    Keyed on the same ``(tier, backend)`` axis cache events use.
+    Keyed by tier and backend within its private or shared ownership scope.
 
     Attributes:
         tier: ``Tier.L1`` or ``Tier.L2``.
