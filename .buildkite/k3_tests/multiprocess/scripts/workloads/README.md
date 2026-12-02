@@ -99,12 +99,3 @@ OPT-125M random-prefill benchmark sends chat requests, so the engine needs a cha
 template. For this fixed BF16 model, the CPU harness supplies
 `RR_TOKENS_PER_GB=29127` (36,864 KV bytes per token) because an offline engine can
 register a snapshot path that differs from the served model ID.
-
-The same opt-125m / LMCache-driven / gRPC leg also runs the fast restart.
-It starts a fresh vLLM instance with a 90-second heartbeat interval and
-verifies a cache round trip. It restarts only LMCache before the earliest
-second heartbeat, measured from before vLLM was launched. It then waits for
-the original worker to re-register and requires completed L1 writes, L1 reads,
-engine-loaded chunks, and identical output on a new prompt. Any vLLM
-degraded-mode entry fails the test. Status snapshots and the restarted server
-log are retained in `recovery/heartbeat_gap/`.
