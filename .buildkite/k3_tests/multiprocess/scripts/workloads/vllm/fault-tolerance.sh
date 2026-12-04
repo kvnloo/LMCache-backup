@@ -175,37 +175,44 @@ echo "Will kill after ${KILL_DELAY}s into bench."
 run_bench "Mid-flight kill" "ft_midflight.json" &
 BENCH_PID=$!
 
-# CLI/tokenizer startup can outlast KILL_DELAY; inject only after serving starts.
-python3 - "$VLLM_PORT" <<'PYWAIT'
+wait_for_active_inference() {
+    python3 - "$VLLM_PORT" "$BENCH_PID" "$1" <<'PYWAIT'
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 
-url = f"http://localhost:{sys.argv[1]}/metrics"
+port, bench_pid, phase = sys.argv[1:]
+bench_pid = int(bench_pid)
+url = f"http://localhost:{port}/metrics"
 deadline = time.monotonic() + 120
 while time.monotonic() < deadline:
+    try:
+        os.kill(bench_pid, 0)
+    except ProcessLookupError:
+        raise SystemExit("Benchmark finished before fault injection") from None
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             lines = response.read().decode().splitlines()
         running = sum(float(line.rsplit(" ", 1)[1]) for line in lines
                       if line.startswith("vllm:num_requests_running{"))
         if running > 0:
-            print("Observed active vLLM requests before fault injection", flush=True)
+            print(f"Observed active vLLM requests {phase}", flush=True)
             break
     except (urllib.error.URLError, TimeoutError):
         pass
     time.sleep(0.05)
 else:
-    raise SystemExit("No active inference observed before fault injection")
+    raise SystemExit(f"No active inference observed {phase}")
 PYWAIT
-if [[ $? -ne 0 ]]; then exit 1; fi
+}
+
+# Start the delay only after serving begins, then check again before stopping LMCache.
+wait_for_active_inference "before the kill delay" || exit 1
 sleep "$KILL_DELAY"
-if ! kill -0 "$BENCH_PID" 2>/dev/null; then
-    echo "FAIL: benchmark finished before fault injection"
-    exit 1
-fi
-echo "Killing LMCache server (PID: $LMCACHE_PID)..."
+echo "Waiting for active inference before stopping LMCache (PID: $LMCACHE_PID)..."
+wait_for_active_inference "after the kill delay" || exit 1
 python3 "${SCRIPT_DIR}/../../stop-processes.py" "$LMCACHE_PID" \
     --ports "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" || exit 1
 echo "LMCache server killed at +${KILL_DELAY}s."

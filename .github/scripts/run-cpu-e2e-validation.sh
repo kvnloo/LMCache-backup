@@ -1011,9 +1011,31 @@ if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
       cat "$GAP_DIR/$phase.body" >> "$PROMPT_FILE"
       l1_round_trip_verify_cache_service "$phase"
     }
+    wait_for_fast_restart_store() {
+      local PROMPT_FILE="$GAP_DIR/recovery_probe.prompt"
+      local MAX_TOKENS=8
+      local writes_before writes_after deadline
+      printf '%s recovery probe\n' "$BUILD_ID" > "$PROMPT_FILE"
+      l1_round_trip_build_prompt "$GAP_DIR/recovery_probe.body" recovery_probe 4
+      cat "$GAP_DIR/recovery_probe.body" >> "$PROMPT_FILE"
+      writes_before=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total)
+      deadline=$((SECONDS + 30))
+      while ((SECONDS < deadline)); do
+        COMPLETION_TIMEOUT=$((deadline - SECONDS + 1)) \
+          l1_round_trip_send_completion "$GAP_DIR/recovery_probe.output" recovery_probe
+        sleep 1
+        writes_after=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total)
+        if ((writes_after > writes_before)); then
+          return 0
+        fi
+      done
+      echo "FAIL: Worker re-registered but completed no L1 writes after the fast restart" >&2
+      return 1
+    }
     verify_fast_restart_cache before_fast_restart
     python3 "$MP_SCRIPTS/workloads/verification/heartbeat-gap.py" \
       "$GAP_DIR" "$HEARTBEAT_START_BOUND" "$VLLM_MP_HEARTBEAT_INTERVAL"
+    wait_for_fast_restart_store
     verify_fast_restart_cache after_fast_restart
   )
   if grep -Fq "entering degraded mode" "$VLLM_LOG"; then
