@@ -133,6 +133,20 @@ def test_pickled_identity_subclass_keeps_type_and_state() -> None:
         recovered.tags["tenant"] = "b"
 
 
+@dataclass(frozen=True)
+class _IdentityWithInitializationField(ObjectKeyIdentity):
+    _identity_initialized: str = "custom"
+
+
+def test_identity_subclass_keeps_its_initialization_field() -> None:
+    identity = _IdentityWithInitializationField(b"chunk", 7, "model")
+    field_name = "_identity_initialized"
+    assert getattr(identity, field_name) == "custom"
+
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert recovered == identity
+
+
 class _IdentityWithDefaultTags(ObjectKeyIdentity):
     def __post_init__(self) -> None:
         super().__post_init__()
