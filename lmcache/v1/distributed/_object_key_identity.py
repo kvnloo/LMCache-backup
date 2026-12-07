@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, dataclass, field
+from inspect import getattr_static, isdatadescriptor
 from typing import SupportsIndex
 
 # First Party
@@ -89,7 +90,10 @@ class ObjectKeyIdentity:
             )
         if self.__dict__.get("_lmcache_identity_restore") is _RESTORING_IDENTITY:
             del self.__dict__["_lmcache_identity_restore"]
-        elif hasattr(self, "chunk_hash"):
+        elif "chunk_hash" in self.__dict__ or (
+            isdatadescriptor(getattr_static(type(self), "chunk_hash", None))
+            and hasattr(self, "chunk_hash")
+        ):
             raise FrozenInstanceError(
                 "cannot restore state on an initialized object key identity"
             )
