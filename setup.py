@@ -12,6 +12,7 @@ from types import ModuleType
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 
 ROOT_DIR = Path(__file__).parent
@@ -105,6 +106,25 @@ if __name__ == "__main__":
     if ext_modules and not client_build:
         # Third Party
         from setuptools_rust import RustExtension
+
+        # cibuildwheel runs before-all in a separate shell from the build.
+        rust_selection = os.environ.get("LMCACHE_CIBW_RUST_SELECTION")
+        if rust_selection:
+            toolchain, rustc, cargo_version, rustc_version = (
+                Path(rust_selection).read_text().splitlines()
+            )
+            if toolchain:
+                os.environ["RUSTUP_TOOLCHAIN"] = toolchain
+            else:
+                os.environ.pop("RUSTUP_TOOLCHAIN", None)
+            os.environ["RUSTC"] = rustc
+            for command, expected in (("cargo", cargo_version), (rustc, rustc_version)):
+                actual = subprocess.check_output([command, "--version"], text=True)
+                if actual.strip() != expected:
+                    raise RuntimeError(
+                        f"{command} reports {actual.strip()!r} in the wheel build. "
+                        f"Expected {expected!r} from before-all."
+                    )
 
         rust_options["rust_extensions"] = [
             RustExtension(
