@@ -5,6 +5,7 @@
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, dataclass, replace
+from io import BytesIO
 from types import ModuleType
 import pickle  # noqa: TID251
 import subprocess
@@ -118,6 +119,21 @@ def test_pickled_identity_subclass_overrides_chunk_hash_set_by_new() -> None:
 @dataclass(frozen=True)
 class _ScopedIdentity(ObjectKeyIdentity):
     scope: str = ""
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_pickled_identity_subclass_loads_without_private_module(protocol: int) -> None:
+    class OlderInstallationUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> object:
+            if module == "lmcache.v1.distributed._object_key_identity":
+                raise ModuleNotFoundError(module)
+            return super().find_class(module, name)
+
+    identity = _ScopedIdentity(b"chunk", 7, "model", scope="scope")
+    payload = pickle.dumps(identity, protocol=protocol)
+    recovered = OlderInstallationUnpickler(BytesIO(payload)).load()
+    assert type(recovered) is _ScopedIdentity
+    assert recovered == identity
 
 
 def test_pickled_identity_subclass_keeps_type_and_state() -> None:
