@@ -2,7 +2,7 @@
 """Object key identities and the optional Rust backing store."""
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, dataclass, field
 from typing import SupportsIndex
 
@@ -67,7 +67,17 @@ class ObjectKeyIdentity:
             # Keep unpickling through the constructor, including on older releases.
             *fields, tags = _matching_fields(self)
             return ObjectKeyIdentity, (*fields, dict(tags))
-        return super().__reduce_ex__(protocol)
+        reduction = super().__reduce_ex__(protocol)
+        if (
+            isinstance(reduction, tuple)
+            and len(reduction) >= 3
+            and reduction[2] is not None
+            and type(self).__setstate__ is ObjectKeyIdentity.__setstate__
+        ):
+            factory, args, *state = reduction
+            # Keep state separate so pickle and deepcopy can memoize the instance.
+            return _reconstruct_identity, (factory, args), *state
+        return reduction
 
     def __setstate__(
         self,
@@ -77,8 +87,9 @@ class ObjectKeyIdentity:
             raise FrozenInstanceError(
                 "cannot restore state on a native object key identity"
             )
-        # Subclass defaults assigned by __new__ can be replaced during unpickling.
-        if type(self) is ObjectKeyIdentity and "chunk_hash" in self.__dict__:
+        if self.__dict__.get("_lmcache_identity_restore") is _RESTORING_IDENTITY:
+            del self.__dict__["_lmcache_identity_restore"]
+        elif hasattr(self, "chunk_hash"):
             raise FrozenInstanceError(
                 "cannot restore state on an initialized object key identity"
             )
@@ -92,6 +103,18 @@ class ObjectKeyIdentity:
             object.__setattr__(self, name, value)
         if type(self) is ObjectKeyIdentity and hasattr(self, "tags"):
             object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+
+
+_RESTORING_IDENTITY = object()
+
+
+def _reconstruct_identity(
+    factory: Callable[..., ObjectKeyIdentity], args: tuple[object, ...]
+) -> ObjectKeyIdentity:
+    """Allocate an identity and allow pickle to restore its state once."""
+    identity = factory(*args)
+    identity.__dict__["_lmcache_identity_restore"] = _RESTORING_IDENTITY
+    return identity
 
 
 # Keep the public name used by existing pickles and older LMCache releases.
