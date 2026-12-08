@@ -19,6 +19,7 @@ import time
 import weakref
 
 # First Party
+from lmcache.lmcache_native import TTLLock
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_l1_only
 from lmcache.v1.distributed.config import EvictionConfig
@@ -81,6 +82,9 @@ class StoreListener(L1ManagerListener):
 
     def __init__(self) -> None:
         self._pending_keys: list[ObjectKey] = []
+        # The hold each pending key was written with (write-back listener
+        # only), dropped together with the key.
+        self._pending_holds: dict[ObjectKey, TTLLock] = {}
         # Keys deleted from L1 since the last pop. A pending key deleted
         # before the pop leaves ``_pending_keys``.
         self._deleted_keys: list[ObjectKey] = []
@@ -112,10 +116,29 @@ class StoreListener(L1ManagerListener):
             tuple[list[ObjectKey], list[ObjectKey]]: The written keys and
             the deleted keys.
         """
+        written, deleted, _ = self.pop_pending_changes_and_holds()
+        return written, deleted
+
+    def pop_pending_changes_and_holds(
+        self,
+    ) -> tuple[list[ObjectKey], list[ObjectKey], list[TTLLock]]:
+        """
+        Like :meth:`pop_pending_changes`, and the write-back holds of the
+        written keys, taken in the same step.
+
+        The holds belong to the writes just popped: a key deleted and
+        written again since then carries a new hold, which a later pop
+        returns with its own notification.
+
+        Returns:
+            tuple: The written keys, the deleted keys and the holds.
+        """
         with self._lock:
             written, deleted = self._pending_keys, self._deleted_keys
+            holds = list(self._pending_holds.values())
             self._pending_keys, self._deleted_keys = [], []
-        return written, deleted
+            self._pending_holds = {}
+        return written, deleted, holds
 
     def pending_count(self) -> int:
         """Return the number of pending keys waiting to be processed."""
@@ -138,6 +161,32 @@ class StoreListener(L1ManagerListener):
             self._pending_keys.extend(keys)
         self._event_fd.notify()
 
+    def on_l1_keys_write_held(
+        self, keys: list[ObjectKey], holds: list[TTLLock]
+    ) -> None:
+        """
+        Enqueue keys with their write-back holds and signal the notifier.
+
+        Called inside L1Manager's lock, in place of
+        ``on_l1_keys_write_finished``. Keys and holds are queued in one step,
+        so a pop never sees a key without its hold.
+
+        Args:
+            keys (list[ObjectKey]): Keys that finished writing.
+            holds (list[TTLLock]): The hold of each key, in the same order.
+        """
+        with self._lock:
+            self._pending_keys.extend(keys)
+            for key, hold in zip(keys, holds, strict=True):
+                if is_l1_only(key):
+                    # Never stored to L2: nothing to wait for, so the key
+                    # must not stay unevictable until the loop gets to it.
+                    if hold.is_locked():
+                        hold.unlock()
+                else:
+                    self._pending_holds[key] = hold
+        self._event_fd.notify()
+
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
         pass
 
@@ -155,6 +204,8 @@ class StoreListener(L1ManagerListener):
             if self._pending_keys:
                 deleted = set(keys)
                 self._pending_keys = [k for k in self._pending_keys if k not in deleted]
+                for key in deleted:
+                    self._pending_holds.pop(key, None)
             self._deleted_keys.extend(keys)
 
     def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]) -> None:
@@ -274,7 +325,17 @@ class StoreController(StorageControllerInterface):
         self._adapter_ctrl_efd = create_event_notifier()
 
         self._listener = StoreListener()
-        self._l1_manager.register_listener(self._listener)
+        # Written keys arrive with a write-back hold (not evictable) and the
+        # loop releases it once it has submitted or deferred the key, so a
+        # key cannot be evicted before the store loop has even seen it.
+        # Only while an adapter can take the keys: StorageManager creates a
+        # controller for every L1 manager, and without a target nothing would
+        # ever release the holds the loop has to get to first.
+        self._holding_writes = bool(self._l2_adapters)
+        if self._holding_writes:
+            self._l1_manager.register_write_back_listener(self._listener)
+        else:
+            self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
 
         # (adapter_index, task_id) -> InFlightStoreTask
@@ -358,6 +419,11 @@ class StoreController(StorageControllerInterface):
         self._listener.notify()
         self._thread.join()
         self._cleanup_in_flight_tasks()
+        # Detach first: a key written from here on is neither reported to
+        # this controller nor held for it, so the drain below sees every hold.
+        self._l1_manager.unregister_listener(self._listener)
+        _, _, holds = self._listener.pop_pending_changes_and_holds()
+        self._l1_manager.release_write_back_holds(holds)  # never processed
         self._listener.close()
         self._adapter_ctrl_efd.close()
         if StoreController._gauge_targets.get(self._l1_manager.config.tag) is self:
@@ -573,6 +639,7 @@ class StoreController(StorageControllerInterface):
                 self._efd_to_adapter_index[efd] = op.adapter_id
                 poller.register(efd, select.POLLIN)
                 logger.info("StoreController attached adapter %d", op.adapter_id)
+                self._sync_write_back_holds()
                 op.done.set()
             elif isinstance(op, RemoveAdapterOp):
                 if op.adapter_id not in self._l2_adapters:
@@ -587,6 +654,21 @@ class StoreController(StorageControllerInterface):
                     "StoreController draining adapter %d (no new stores routed)",
                     op.adapter_id,
                 )
+                self._sync_write_back_holds()
+
+    def _sync_write_back_holds(self) -> None:
+        """Hold written keys only while an active adapter exists (store loop
+        thread). Keys written in between are queued like before, without a
+        hold; there is nothing to store them to."""
+        enabled = len(self._l2_adapters) > len(self._draining)
+        if enabled == self._holding_writes:
+            return
+        if enabled:
+            self._l1_manager.register_write_back_listener(self._listener)
+        else:
+            self._l1_manager.unregister_listener(self._listener)
+            self._l1_manager.register_listener(self._listener)
+        self._holding_writes = enabled
 
     def _adapter_in_use(self, adapter_id: int) -> bool:
         """True if any in-flight store task targets ``adapter_id``."""
@@ -615,7 +697,7 @@ class StoreController(StorageControllerInterface):
     def _process_l1_changes(self) -> None:
         """Drop keys deleted from L1 from the queue, then queue the newly
         written keys, so the queue only holds keys still in L1."""
-        written, deleted = self._listener.pop_pending_changes()
+        written, deleted, holds = self._listener.pop_pending_changes_and_holds()
         gone = self._queued_keys.intersection(deleted)
         if gone:
             self._queued_keys -= gone
@@ -638,9 +720,9 @@ class StoreController(StorageControllerInterface):
                 )
             )
         if written:
-            self._process_new_keys(written)
+            self._process_new_keys(written, holds)
 
-    def _process_new_keys(self, keys: list[ObjectKey]) -> None:
+    def _process_new_keys(self, keys: list[ObjectKey], holds: list[TTLLock]) -> None:
         """
         Queue a batch of newly written keys, one group per shape, then
         submit what the budget allows (see ``_submit_queued``). Keys marked
@@ -649,17 +731,24 @@ class StoreController(StorageControllerInterface):
 
         Args:
             keys (list[ObjectKey]): Keys that finished writing to L1.
+            holds (list[TTLLock]): The write-back holds those writes took.
         """
 
         # A rewritten key is deleted again once its own store finishes.
         self._deferred_l1_deletions.difference_update(keys)
-        # Lookups read unfull-chunk tails from L1 only, so an L2 copy would
-        # never be read (#6747).
-        keys = [key for key in keys if not is_l1_only(key)]
-        for group in _group_keys_by_shape(keys).values():
-            self._queued.append(group)
-            self._queued_keys.update(group)
-        self._submit_queued()
+        try:
+            # Lookups read unfull-chunk tails from L1 only, so an L2 copy
+            # would never be read (#6747).
+            keys = [key for key in keys if not is_l1_only(key)]
+            for group in _group_keys_by_shape(keys).values():
+                self._queued.append(group)
+                self._queued_keys.update(group)
+            self._submit_queued()
+        finally:
+            # Submitted keys are read-locked by now; keys still queued wait
+            # for the budget and stay evictable meanwhile (#5863), so the
+            # hold ends here either way.
+            self._l1_manager.release_write_back_holds(holds)
 
     def _submit_queued(self) -> None:
         """Submit queued groups, oldest first, while under the budget. Keys

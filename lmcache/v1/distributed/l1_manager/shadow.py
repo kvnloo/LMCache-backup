@@ -103,6 +103,10 @@ class ShadowL1Manager(BaseL1Manager):
         """Ignore ``listener``: views are nothing to store and nothing to
         evict, so the controllers of a shadow hear no key event."""
 
+    def register_write_back_listener(self, listener: L1ManagerListener) -> None:
+        """Ignore ``listener``, like :meth:`register_listener`: a shadow
+        admits nothing to write back, so it takes no write-back hold."""
+
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:

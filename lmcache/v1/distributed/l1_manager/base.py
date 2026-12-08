@@ -4,7 +4,7 @@
 # Standard
 from abc import abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 import threading
 import weakref
@@ -93,6 +93,14 @@ class L1ObjectState:
 
     is_temporary: bool
     """ Whether the object is temporary (need to be deleted after read). """
+
+    write_back_holds: list[TTLLock] = field(default_factory=list)
+    """ One hold per write-back listener, each held from admission until that
+    listener has taken the key (see ``register_write_back_listener``); while
+    any is held the object is not evictable. Explicit deletes ignore them. """
+
+    def is_write_back_held(self) -> bool:
+        return any(hold.is_locked() for hold in self.write_back_holds)
 
     staging_charge: int = 0
     """ Bytes added to the staging counter while the object is staged.
@@ -243,6 +251,9 @@ class BaseL1Manager(L1ManagerInterface):
         self._read_ttl_seconds = config.read_ttl_seconds
 
         self._registered_listeners: list[L1ManagerListener] = []
+        # Subset of ``_registered_listeners`` whose written keys carry a
+        # write-back hold until the listener releases them.
+        self._write_back_listeners: list[L1ManagerListener] = []
 
         self._event_bus = get_event_bus()
 
@@ -309,17 +320,72 @@ class BaseL1Manager(L1ManagerInterface):
     def register_listener(self, listener: L1ManagerListener) -> None:
         """Register a listener for L1Manager events.
 
+        A listener that is already registered is not added again, so one
+        :meth:`unregister_listener` removes it.
+
         Args:
             listener: The listener to register.
         """
         with self._lock:
-            self._registered_listeners.append(listener)
+            if listener not in self._registered_listeners:
+                self._registered_listeners.append(listener)
+
+    def register_write_back_listener(self, listener: L1ManagerListener) -> None:
+        """Register a listener that must see every written key while resident.
+
+        Like :meth:`register_listener`, but the listener is told about
+        written keys through ``on_l1_keys_write_held``, and every such key
+        carries one write-back hold, taken in the admission critical
+        section. While a hold is outstanding :meth:`is_key_evictable` is
+        False, so eviction skips the key until the listener passes the hold
+        it received to :meth:`release_write_back_holds`. Every write-back
+        listener gets its own hold, so one listener releasing (or releasing
+        twice) does not free the key for the others. Explicit
+        :meth:`delete` calls ignore holds. Holds are TTL locks (read TTL), so
+        a hold that is never released expires. :meth:`unregister_listener`
+        ends the holds for later writes; those already taken stay until the
+        listener releases them.
+
+        Registering a listener that is already a write-back listener does
+        nothing.
+
+        Args:
+            listener: The listener to register.
+        """
+        with self._lock:
+            if listener in self._write_back_listeners:
+                return  # one hold per listener: a repeat would not get its own
+            if listener not in self._registered_listeners:
+                self._registered_listeners.append(listener)
+            self._write_back_listeners.append(listener)
+
+    def release_write_back_holds(self, holds: list[TTLLock]) -> None:
+        """Release one level of each hold. Holds that expired or were already
+        released are skipped. Publishes no events.
+
+        Takes no manager lock (a hold is a single-level atomic TTL lock), so
+        a listener may call it from its ``on_l1_keys_write_held`` to release
+        a key it decides not to wait for, and any thread may release twice.
+
+        A hold belongs to one write of one key, so releasing the hold of a
+        write that was since deleted does not touch the object written
+        after it.
+
+        Args:
+            holds: Holds previously given to a write-back listener.
+        """
+        for hold in holds:
+            if hold.is_locked():
+                hold.unlock()
 
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         """Wait for any active callback and remove the listener if registered."""
         with self._lock:
             if listener in self._registered_listeners:
                 self._registered_listeners.remove(listener)
+            # Later writes must not take a hold that nobody will release.
+            if listener in self._write_back_listeners:
+                self._write_back_listeners.remove(listener)
 
     @l1_mgr_synchronized
     def reserve_read(
@@ -662,6 +728,9 @@ class BaseL1Manager(L1ManagerInterface):
         ret: dict[ObjectKey, L1Error] = {}
         notification_keys: list[ObjectKey] = []
         notification_keys_meta: list[L1ObjectMeta] = []
+        # Per written key, one hold for each write-back listener (in the order
+        # the listeners are notified).
+        notification_holds: list[list[TTLLock]] = []
         discarded: list[MemoryObj] = []
 
         for key in keys:
@@ -678,16 +747,40 @@ class BaseL1Manager(L1ManagerInterface):
                 )
                 discarded.append(entry.memory_obj)
                 continue
-            self._objects[key] = entry
             if not entry.is_temporary:
+                if self._write_back_listeners:
+                    # Installed before the entry is published: the lock-free
+                    # ``is_key_evictable`` must never see it without its hold.
+                    # Each listener gets its own, so releasing one listener's
+                    # hold (even twice) never frees another's.
+                    holds = []
+                    for _ in self._write_back_listeners:
+                        hold = TTLLock(self._read_ttl_seconds)
+                        hold.lock()
+                        holds.append(hold)
+                    entry.write_back_holds = holds
+                    notification_holds.append(holds)
                 notification_keys.append(key)
                 notification_keys_meta.append(self._object_meta(entry.memory_obj))
+            self._objects[key] = entry
 
         self._memory_manager.free(discarded)
 
         if notification_keys:
+            # A listener registered twice is told once.
+            notified: set[int] = set()
             for listener in self._registered_listeners:
-                listener.on_l1_keys_write_finished(notification_keys)
+                if id(listener) in notified:
+                    continue
+                notified.add(id(listener))
+                if listener in self._write_back_listeners:
+                    index = self._write_back_listeners.index(listener)
+                    listener.on_l1_keys_write_held(
+                        notification_keys,
+                        [holds[index] for holds in notification_holds],
+                    )
+                else:
+                    listener.on_l1_keys_write_finished(notification_keys)
             self._event_bus.publish(
                 Event(
                     event_type=EventType.L1_WRITE_FINISHED,
@@ -788,7 +881,11 @@ class BaseL1Manager(L1ManagerInterface):
 
     @l1_mgr_synchronized
     def delete(
-        self, keys: list[ObjectKey], force: bool = False
+        self,
+        keys: list[ObjectKey],
+        force: bool = False,
+        *,
+        evicting: bool = False,
     ) -> dict[ObjectKey, L1Error]:
         """Delete the given keys from L1 cache.
 
@@ -801,6 +898,10 @@ class BaseL1Manager(L1ManagerInterface):
                 live staging objects. This may free memory a concurrent
                 store/read still uses (same hazard as :meth:`clear` with
                 ``force=True``); use with care.
+            evicting: Set by the eviction controller. A key with an
+                outstanding write-back hold is then kept, rechecked here
+                under the manager lock because the eviction candidate
+                check is lock-free. Explicit deletes ignore holds.
 
         Returns:
             A dictionary mapping each object key to an L1Error.
@@ -808,7 +909,8 @@ class BaseL1Manager(L1ManagerInterface):
         Errors:
             KEY_NOT_EXIST: The key does not exist.
             KEY_IS_LOCKED: The key is read-locked, or a live staging object
-                exists for it, so it cannot be deleted. Never returned when
+                exists for it, or (with ``evicting``) it holds a write-back
+                hold, so it cannot be deleted. Never returned when
                 ``force`` is True.
         """
         need_to_free: list[MemoryObj] = []
@@ -821,6 +923,13 @@ class BaseL1Manager(L1ManagerInterface):
             if entry is None and key not in self._staging:
                 ret[key] = L1Error.KEY_NOT_EXIST
                 continue
+
+            if evicting and not force and entry is not None:
+                if entry.is_write_back_held():
+                    # ``is_key_evictable`` ran without this lock; the hold
+                    # may have been installed since.
+                    ret[key] = L1Error.KEY_IS_LOCKED
+                    continue
 
             self._reclaim_staging(key, force)
             if key in self._staging:
@@ -1007,12 +1116,19 @@ class BaseL1Manager(L1ManagerInterface):
             key: The object key to check.
 
         Returns:
-            True if the key has a resident object that is not read-locked,
-            or a staging object whose write lock expired; False otherwise.
+            True if the key has a resident object that is not read-locked
+            and holds no write-back hold, or a staging object whose write
+            lock expired; False otherwise.
         """
         entry = self._objects.get(key, None)
-        if entry is not None and not entry.read_lock.is_locked():
-            return True
+        if entry is not None:
+            if entry.is_write_back_held():
+                # Not even through the staging fallback below: reclaiming
+                # another tag's expired reservation deletes the resident
+                # object too, and ``delete()`` ignores holds.
+                return False
+            if not entry.read_lock.is_locked():
+                return True
         per_tag = self._staging.get(key, None)
         if per_tag is None:
             return False

@@ -246,6 +246,19 @@ def test_shadow_calls_no_listener(shadow: ShadowL1Manager) -> None:
     assert listener.method_calls == []
 
 
+def test_shadow_ignores_a_write_back_listener(shadow: ShadowL1Manager) -> None:
+    """The store controller registers as a write-back listener; on a shadow
+    that must stay as inert as ``register_listener``: no event, and no key
+    queued for a store that will never happen."""
+    listener = MagicMock()
+    shadow.register_write_back_listener(listener)
+    _lend(shadow, Lease())
+    shadow.unsafe_read([KEY])
+    shadow.finish_read([KEY])
+    shadow.delete([KEY], force=True)
+    assert listener.method_calls == []
+
+
 def test_borrow_read_locks_without_allocating(shadow: ShadowL1Manager) -> None:
     """reserve_write stages without a capacity check (and temporary, whatever
     the caller asked); the bound placeholder is admitted read-locked, and the
