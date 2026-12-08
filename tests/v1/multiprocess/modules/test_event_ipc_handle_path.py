@@ -228,7 +228,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         has_unfull_chunk=lambda chunk_size: False,
     )
 
-    assert module.store(key, 1, [[]], b"store-producer") == (
+    assert module.store(key, 1, [[]], b"store-producer").result() == (
         b"completion-handle",
         True,
     )

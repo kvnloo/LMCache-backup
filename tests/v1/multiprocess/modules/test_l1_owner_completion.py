@@ -151,11 +151,8 @@ def test_store_owner_callback_round_trip(
         num_kernel_groups=2,
         object_groups=[ObjectGroupInfo(kernel_group_indices=[i]) for i in range(2)],
     )
-    entry = SimpleNamespace(
-        cache_context=cache_context,
-        model_name="model",
-        chunk_size=2,
-        event_backend=backend,
+    entry = transfer.ContextEntry(
+        cache_context, "model", 1, 2, event_backend=cast(Any, backend)
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
     try:
@@ -173,7 +170,7 @@ def test_store_owner_callback_round_trip(
             1,
             [[1], [2]],
             b"producer",
-        )
+        ).result()
         assert succeeded is (failure == "none")
         assert len(copied) == 2
         end_event = ctx.event_bus.publish_on_stream.call_args.args[1]

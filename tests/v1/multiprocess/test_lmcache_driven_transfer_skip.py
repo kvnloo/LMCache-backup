@@ -243,7 +243,7 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
-    )
+    ).result()
     assert ok
     assert [
         call.args[0]
@@ -279,7 +279,7 @@ def test_store_skip_chunks_drops_caller_masked_chunks(
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
         skip_chunks=[False, True],
-    )
+    ).result()
     assert ok
     reserved = [
         call.args[0]
@@ -315,7 +315,7 @@ def test_store_mask_checks_only_the_requested_object_groups(
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
         mask_object_groups=mask_object_groups,
-    )
+    ).result()
     assert ok
     assert mask == expected
 
@@ -461,7 +461,7 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
             1,
             [[1, 2]],
             b"producer",
-        )
+        ).result()
     assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
 
 
@@ -479,7 +479,7 @@ def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
             1,
             [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
             b"producer",
-        )
+        ).result()
     queued = [c.args[1] for c in callback.call_args_list]
     assert "abort_write" not in queued and "finish_write" not in queued
 
@@ -625,7 +625,7 @@ def test_store_of_only_an_unfull_chunk_reserves_temporary_objects(monkeypatch):
         1,
         [[5], [6], [7]],
         b"producer",
-    )
+    ).result()
 
     assert ok and mask == [True]
     assert reserved[-2:] == [(["g0u"], True), (["g1u"], True)]
@@ -651,7 +651,7 @@ def test_store_skips_an_unfull_chunk_that_does_not_fit_the_staging_buffer(
         1,
         [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
         b"producer",
-    )
+    ).result()
 
     # The full chunk is still stored; no group of the tail is reserved.
     assert ok
@@ -671,7 +671,7 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
         # Two blocks per full chunk, then the unfull chunk's block.
         [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
         b"producer",
-    )
+    ).result()
 
     assert ok and mask == [True, True]
     assert (["g0c0"], False) in reserved and (["g0u"], False) in reserved
@@ -703,7 +703,7 @@ def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
         1,
         [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
         b"producer",
-    )
+    ).result()
 
     assert ok and mask == [True, False]
     assert (["g0c0"], False) in reserved

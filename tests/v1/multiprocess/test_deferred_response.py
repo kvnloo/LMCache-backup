@@ -133,3 +133,22 @@ def test_closing_the_server_fails_a_pending_call(served) -> None:
     server.close()
     with pytest.raises((MPRequestError, MPServerUnavailableError)):
         first.result(5)
+
+
+def test_then_converts_the_result_when_the_deferred_completes() -> None:
+    deferred: Deferred[int] = Deferred()
+    doubled = deferred.then(lambda value: value * 2)
+    assert not doubled.query()
+    deferred.set_result(21)
+    assert doubled.result() == 42
+    assert Deferred.completed(1).then(str).result() == "1"
+
+
+def test_then_passes_on_an_error_of_the_deferred_or_of_the_conversion() -> None:
+    failed: Deferred[int] = Deferred()
+    converted = failed.then(lambda value: value)
+    failed.set_exception(RuntimeError("no result"))
+    with pytest.raises(RuntimeError, match="no result"):
+        converted.result()
+    with pytest.raises(ZeroDivisionError):
+        Deferred.completed(0).then(lambda value: 1 // value).result()

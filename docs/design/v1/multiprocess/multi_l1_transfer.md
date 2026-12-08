@@ -49,7 +49,7 @@ class DMAContext(ABC):
     def run_step(self, step: StepTransfer) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
-    def flush(self, on_done) -> None: ...   # reports when all is queued
+    def flush(self, on_done) -> None: ...   # reports how the request ended
 
     @abstractmethod
     def close(self) -> None: ...            # release what it holds
@@ -59,8 +59,8 @@ class DMAContext(ABC):
 |---|---|---|---|
 | context class | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
 | `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | aligned I/O overlapped on slot streams, else False | False |
-| `run_step`, `flush` | default (on-stream) | default (on-stream), in its own slots | `run_step` rejects the step: not implemented |
-| `close` | nothing to release | drains its slot streams, deregisters its slots | nothing to release |
+| `run_step`, `flush` | default (on-stream) | default (on-stream), in its own slots; with slot streams, queued for its pipeline thread | `run_step` rejects the step: not implemented |
+| `close` | nothing to release | finishes what is queued, drains its slot streams, deregisters its slots | nothing to release |
 
 Every engine states its bulky-transfer path and what it releases; only
 `run_step` and `flush` have a default.
@@ -79,8 +79,9 @@ transfer package, so it sees them as `AttachedDMA` objects that only need
 `close`.
 
 `dma_context.py` also holds `RetrieveDMAContexts` and
-`retrieve_dma_contexts`, which note the contexts one retrieve used and flush
-them.
+`retrieve_dma_contexts`, which note the contexts one request (retrieve or
+store) used and flush them. A flush reports a `DMAOutcome`: `OK`, `FAILED`
+(nothing in flight) or `UNCONFIRMED` (a DMA may still run).
 
 ## Adding resources to an engine
 
@@ -163,6 +164,7 @@ today, so that body can become
 
 - A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
 - Overlap across the cache contexts of one slab (TP ranks): #5701 planned it as its part 2.
+- Overlap across the requests of one engine: a pending reply holds the client's affinity key, so the next request's chunks cannot join the slot window yet.
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.
 
 ## NVMe DMA: overlapped aligned I/O
@@ -185,15 +187,35 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   `io_concurrency > 0`, each the size of its staging region with whole
   aligned pages of slab space. A retrieve also needs host block ids with no
   block written twice. Any other run is staged in order.
-- **Overlap.** Chunk i goes to slot stream i % n, after the cache context's
-  stream. A read is checked (`synchronize_and_check`), then scattered and
+- **Pipeline thread.** The overlap runs on one thread per context, the
+  only one that queues on the slot streams or drains them. A request
+  handler (inside `retrieve_dma_contexts`) clones the run's block ids, puts
+  the run on the pipeline's queue and returns; an ordered step of the same
+  context is queued too, because it stages in the same slots, and runs on
+  the cache context's stream once they are idle. A caller outside
+  `retrieve_dma_contexts` waits for its run, as before.
+- **Overlap.** Chunks go to the slot streams round robin, each stream after
+  the cache context's stream (a stream event; no stream waits for a slot
+  stream). A read is checked (`synchronize_and_check`), then scattered and
   waited for before its slot is reused. A write is gathered, zero-padded to
-  a page, written, and checked. Nothing is in flight when the run returns.
-- **Failure.** A short transfer raises `GdsIOError` after every slot stream
-  drained. If one cannot be drained, the context raises
-  `UnconfirmedDMAError` and never uses or frees its slots again. `retrieve`
-  then keeps the read locks and `store` keeps the write reservations, and
-  both raise, so the engine gets no completion event.
+  a page, written, and checked. The window rolls on across the runs of one
+  request.
+- **Completion.** The request's `flush` puts a marker on the queue. When
+  the pipeline reaches it, every chunk of the request is retired, and it
+  reports `OK`. The handler's completion then records the event and commits
+  on the cache context's stream, so both come after the slot work. The reply
+  is a `Deferred`: the handler's thread is free meanwhile; the client's
+  affinity key is still held, so one engine's requests do not overlap.
+- **Failure.** A short transfer drains every slot stream, drops the rest of
+  the request and reports `FAILED`: read locks are released, a store is
+  aborted, the reply is False. If a slot stream cannot be drained, the
+  context reports `UNCONFIRMED` and never uses or frees its slots again:
+  `retrieve` keeps the read locks, `store` keeps the write reservations, and
+  the reply is an `UnconfirmedDMAError`, so the engine gets no completion
+  event. Outside `retrieve_dma_contexts` the same two cases raise
+  `GdsIOError` and `UnconfirmedDMAError`.
+- **Close.** The pipeline finishes what is queued and reports it, then the
+  slot streams and slots are released.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.

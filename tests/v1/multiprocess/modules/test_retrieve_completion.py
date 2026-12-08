@@ -23,7 +23,11 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAContext,
+    DMAOutcome,
+    UnconfirmedDMAError,
+)
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     run_step,
@@ -43,6 +47,12 @@ class _Storage(FakeStorageManager):
     def unsafe_read(self, keys, l1_owners=None):
         return list(keys), [SimpleNamespace(get_size=lambda: 64) for _ in keys]
 
+    def reserve_write(self, keys, layout):
+        return {
+            key: SimpleNamespace(get_size=lambda: 64, get_l1_manager=lambda: 7)
+            for key in keys
+        }
+
 
 @pytest.fixture
 def harness(monkeypatch: pytest.MonkeyPatch):
@@ -61,6 +71,10 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", NoopDispatcher)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda c, b: b)
+    monkeypatch.setattr(transfer, "get_layout_desc", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        transfer, "all_null_chunk_masks", lambda *args: [[False, False]]
+    )
     monkeypatch.setattr(transfer.torch_dev, "device", lambda d: nullcontext())
 
     def stream(stream: Any) -> nullcontext[None]:
@@ -72,6 +86,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         transfer, "submit_callback_to_stream", lambda s, kind, p: state.release(kind)
     )
     cache_context_close = lambda: order.append("close")  # noqa: E731
+    close_dma_contexts = lambda: order.append("close_dma")  # noqa: E731
 
     def publish_on_stream(stream: Any, event: Any) -> None:
         order.append(event.event_type)
@@ -88,8 +103,11 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         storage_manager=_Storage(),
         get_read_owners=lambda request_id: None,
         event_bus=SimpleNamespace(
-            publish=lambda event: None, publish_on_stream=publish_on_stream
+            publish=lambda event: None,
+            publish_on_stream=publish_on_stream,
+            has_subscribers=lambda event_type: False,
         ),
+        null_block_id=-1,
         resolve_obj_keys=resolve_obj_keys,
     )
     module: Any = transfer.LMCacheDrivenTransferModule(cast(Any, ctx))
@@ -118,6 +136,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         kv_layer_groups_manager=SimpleNamespace(
             num_object_groups=1,
             num_kernel_groups=1,
+            object_groups=[SimpleNamespace(kernel_group_indices=[0])],
             get_attn_desc=lambda: SimpleNamespace(
                 num_chunks_in_sw=[-1], group_kinds=()
             ),
@@ -125,6 +144,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         calculate_num_blocks=lambda chunk_size, group_idx: 1,
         transfer_object_group=transfer_object_group,
         close=lambda: cache_context_close(),
+        close_dma_contexts=lambda: close_dma_contexts(),
     )
     attach_dma_contexts(cache_context)
     attached = cache_context.dma_context
@@ -141,7 +161,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         def run_step(self, step: StepTransfer) -> None:
             pass
 
-        def flush(self, on_done: Callable[[bool], None]) -> None:
+        def flush(self, on_done: Callable[[DMAOutcome], None]) -> None:
             state.flush(on_done)
 
     off_stream = _Context(MagicMock(), cache_context)
@@ -159,10 +179,15 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda iid: entry)
     key = SimpleNamespace(
-        request_id="r", cache_salt="", end=2, has_unfull_chunk=lambda size: False
+        request_id="r",
+        cache_salt="",
+        end=2,
+        worker_id=1,
+        has_unfull_chunk=lambda size: False,
     )
     yield SimpleNamespace(
         retrieve=lambda: module.retrieve(key, 1, [[0, 1]], b"producer"),
+        store=lambda: module.store_with_chunk_mask(key, 1, [[0, 1]], b"producer"),
         order=order,
         ended=ended,
         handed_off=handed_off,
@@ -180,14 +205,14 @@ def _step() -> StepTransfer:
     )
 
 
-def _raise(on_done: Callable[[bool], None]) -> None:
+def _raise(on_done: Callable[[DMAOutcome], None]) -> None:
     raise RuntimeError("flush failed")
 
 
 @pytest.mark.parametrize(
     "flush",
     [
-        lambda on_done: on_done(False),
+        lambda on_done: on_done(DMAOutcome.FAILED),
         _raise,
         # The placeholder context: its run_step raises.
         None,
@@ -212,17 +237,17 @@ def test_a_retrieve_is_answered_when_its_last_context_reports(
 ) -> None:
     """The event, the lock release and the reply wait for a context that
     reports after its flush returned; a second report changes nothing."""
-    late: list[Callable[[bool], None]] = []
+    late: list[Callable[[DMAOutcome], None]] = []
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     response = harness.retrieve()
     assert not response.query()
     assert not set(_COMPLETION) & set(harness.order)
-    late[0](succeeded)
+    late[0](DMAOutcome.OK if succeeded else DMAOutcome.FAILED)
     assert response.result() == (b"completion-handle", succeeded)
     assert harness.order[-3:] == _COMPLETION
     completed = list(harness.order)
-    late[0](not succeeded)
+    late[0](DMAOutcome.FAILED if succeeded else DMAOutcome.OK)
     assert harness.order == completed
     assert response.result() == (b"completion-handle", succeeded)
 
@@ -243,7 +268,7 @@ def test_closing_an_entry_fails_its_pending_retrieve_first(harness) -> None:
     context has not reported is answered False and its read locks released
     before the cache context closes; the late report, from another thread,
     changes nothing."""
-    late: list[Callable[[bool], None]] = []
+    late: list[Callable[[DMAOutcome], None]] = []
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     response = harness.retrieve()
@@ -252,7 +277,7 @@ def test_closing_an_entry_fails_its_pending_retrieve_first(harness) -> None:
     assert response.result() == (b"completion-handle", False)
     assert harness.order[-4:] == [*_COMPLETION, "close"]
     completed = list(harness.order)
-    reporter = threading.Thread(target=late[0], args=(True,))
+    reporter = threading.Thread(target=late[0], args=(DMAOutcome.OK,))
     reporter.start()
     reporter.join(5)
     assert harness.order == completed
@@ -261,7 +286,7 @@ def test_closing_an_entry_fails_its_pending_retrieve_first(harness) -> None:
 def test_a_late_report_that_cannot_release_the_locks_still_answers(harness) -> None:
     """Whatever fails while completing, the request is answered: otherwise
     the client's later requests would wait for ever."""
-    late: list[Callable[[bool], None]] = []
+    late: list[Callable[[DMAOutcome], None]] = []
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     response = harness.retrieve()
@@ -270,7 +295,7 @@ def test_a_late_report_that_cannot_release_the_locks_still_answers(harness) -> N
         raise RuntimeError("release failed")
 
     harness.state.release = fail
-    late[0](True)
+    late[0](DMAOutcome.OK)
     with pytest.raises(RuntimeError, match="release failed"):
         response.result()
 
@@ -280,7 +305,7 @@ def test_a_reaped_entry_is_not_kept_alive_by_its_pending_retrieve(
 ) -> None:
     """The reply and a late context's report outlive the entry; neither
     may hold it, or its IPC memory could not be reclaimed."""
-    late: list[Callable[[bool], None]] = []
+    late: list[Callable[[DMAOutcome], None]] = []
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     registered = [
@@ -300,7 +325,7 @@ def test_a_reaped_entry_is_not_kept_alive_by_its_pending_retrieve(
     registered.pop().close()
     assert response.result() == (b"completion-handle", False)
     assert entry() is None
-    late[0](True)
+    late[0](DMAOutcome.OK)
 
 
 def test_a_retrieve_whose_entry_closed_before_its_device_work_is_refused(
@@ -312,7 +337,7 @@ def test_a_retrieve_whose_entry_closed_before_its_device_work_is_refused(
     harness.state.resolving = harness.entry.close
     response = harness.retrieve()
     assert response.result() == (b"", False)
-    assert harness.order == ["close"]
+    assert harness.order == ["close_dma", "close"]
 
 
 @pytest.mark.parametrize("late", [False, True])
@@ -320,7 +345,7 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     """Unregistered while the handler transfers: close waits for it, so the
     retrieve is answered and its read locks released once before the cache
     context closes; one a context would report late is answered False."""
-    reports: list[Callable[[bool], None]] = []
+    reports: list[Callable[[DMAOutcome], None]] = []
     if late:
         harness.state.flush = reports.append
         harness.handed_off.append(_step())
@@ -343,16 +368,17 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     handler.join(5)
     closer.join(5)
     assert replies[0].result() == (b"completion-handle", not late)
-    assert harness.order[-4:] == [*_COMPLETION, "close"]
+    completed = [call for call in harness.order if call != "close_dma"]
+    assert completed[-4:] == [*_COMPLETION, "close"]
     for report in reports:
-        report(True)
+        report(DMAOutcome.OK)
     assert harness.order.count("finish_read_by_owner") == 1
 
 
 def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> None:
     """A context reports late and its completion is still queuing work when
     the entry closes: the cache context closes only after that work."""
-    late: list[Callable[[bool], None]] = []
+    late: list[Callable[[DMAOutcome], None]] = []
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     response = harness.retrieve()
@@ -364,7 +390,7 @@ def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> No
         harness.order.append(kind)
 
     harness.state.release = slow_release
-    reporter = threading.Thread(target=late[0], args=(True,))
+    reporter = threading.Thread(target=late[0], args=(DMAOutcome.OK,))
     reporter.start()
     assert releasing.wait(5)
     closer = threading.Thread(target=harness.entry.close)
@@ -374,4 +400,105 @@ def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> No
     reporter.join(5)
     closer.join(5)
     assert response.result() == (b"completion-handle", True)
-    assert harness.order[-4:] == [*_COMPLETION, "close"]
+    completed = [call for call in harness.order if call != "close_dma"]
+    assert completed[-4:] == [*_COMPLETION, "close"]
+
+
+def test_a_retrieve_whose_copy_may_still_run_keeps_its_read_locks(harness) -> None:
+    """A context reports, after the handler returned, that a DMA may still
+    run: the engine gets an error in place of the event, and the read locks
+    stay."""
+    late: list[Callable[[DMAOutcome], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.retrieve()
+    assert not response.query()
+    late[0](DMAOutcome.UNCONFIRMED)
+    with pytest.raises(UnconfirmedDMAError):
+        response.result()
+    assert "finish_read_by_owner" not in harness.order
+    assert harness.ended[-1]["num_tokens"] == 0
+
+
+_STORE_END = EventType.MP_STORE_END
+
+
+def test_a_store_commits_when_its_last_context_reports(harness) -> None:
+    """The event, the commit and the reply wait for a context that reports
+    after its flush returned; a second report changes nothing."""
+    late: list[Callable[[DMAOutcome], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.store()
+    assert not response.query()
+    assert not {"record", "finish_write", "abort_write", _STORE_END} & set(
+        harness.order
+    )
+    late[0](DMAOutcome.OK)
+    assert response.result() == (b"completion-handle", True, [True, True])
+    assert harness.order[-3:] == ["record", "finish_write", _STORE_END]
+    assert harness.ended[-1]["stored_count"] == 2
+    completed = list(harness.order)
+    late[0](DMAOutcome.FAILED)
+    assert harness.order == completed
+
+
+def test_a_store_whose_context_reports_failure_is_aborted(harness) -> None:
+    """All or nothing: the reservations are aborted behind the event and no
+    chunk is reported stored."""
+    late: list[Callable[[DMAOutcome], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.store()
+    late[0](DMAOutcome.FAILED)
+    assert response.result() == (b"completion-handle", False, [False, False])
+    assert harness.order[-3:] == ["record", "abort_write", _STORE_END]
+    assert harness.ended[-1]["stored_count"] == 0
+    assert harness.ended[-1]["num_tokens"] == 0
+
+
+def test_a_store_whose_copy_may_still_run_keeps_its_reservations(harness) -> None:
+    """Aborting would free slab space a write may still land in; the engine
+    gets an error in place of the event."""
+    late: list[Callable[[DMAOutcome], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.store()
+    late[0](DMAOutcome.UNCONFIRMED)
+    with pytest.raises(UnconfirmedDMAError):
+        response.result()
+    assert "finish_write" not in harness.order
+    assert "abort_write" not in harness.order
+    assert harness.ended[-1]["stored_count"] == 0
+
+
+def test_closing_an_entry_closes_its_dma_contexts_before_it_fails_a_store(
+    harness,
+) -> None:
+    """A context reports what it had in flight as it closes; only then is a
+    store nobody reported aborted, before the cache context closes."""
+    late: list[Callable[[DMAOutcome], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.store()
+    harness.entry.close()
+    assert response.result() == (b"completion-handle", False, [False, False])
+    calls = [call for call in harness.order if call != "stream"]
+    assert calls[-5:] == [
+        "close_dma",
+        "record",
+        "abort_write",
+        _STORE_END,
+        "close",
+    ]
+
+
+def test_a_context_that_reports_as_it_closes_completes_the_store(harness) -> None:
+    late: list[Callable[[DMAOutcome], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.store()
+    harness.cache_context.close_dma_contexts = lambda: late[0](DMAOutcome.OK)
+    harness.entry.close()
+    assert response.result() == (b"completion-handle", True, [True, True])
+    assert "abort_write" not in harness.order

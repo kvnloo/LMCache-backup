@@ -37,6 +37,7 @@ from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
     modules_for_service,
@@ -670,10 +671,12 @@ def _store_hook_engine(stored_mask):
     eng = MagicMock(spec=BlendModule)
     eng.store = BlendModule.store.__get__(eng)
     eng._transfer_module = MagicMock()
-    eng._transfer_module.store_with_chunk_mask.return_value = (
-        b"evt",
-        True,
-        stored_mask,
+    eng._transfer_module.store_with_chunk_mask.return_value = Deferred.completed(
+        (
+            b"evt",
+            True,
+            stored_mask,
+        )
     )
     eng._transfer_module.get_and_touch_context_entry.return_value = None
     eng._ctx = MagicMock()
@@ -713,7 +716,9 @@ def test_store_registers_fingerprints_only_for_committed_chunks():
     eng = _store_hook_engine([True, True, False, True])
     key = _store_hook_key(4)
 
-    result = eng.store(key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b"")
+    result = eng.store(
+        key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
+    ).result()
 
     assert result == (b"evt", True)
     jobs = []
@@ -735,7 +740,9 @@ def test_store_registers_nothing_when_no_chunk_committed():
     eng = _store_hook_engine([False, False, False])
     key = _store_hook_key(3)
 
-    result = eng.store(key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b"")
+    result = eng.store(
+        key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
+    ).result()
 
     assert result == (b"evt", True)
     assert eng._fingerprint_queue.empty()

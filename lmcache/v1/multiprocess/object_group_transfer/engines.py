@@ -23,6 +23,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    DMAOutcome,
     current_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
@@ -217,7 +218,12 @@ def maybe_execute_bulky_transfer(
     Returns:
         False if nothing was done: the run is then staged per batch.
     """
-    return get_dma_context(cache_context, engine).maybe_execute_bulky_transfer(transfer)
+    context = get_dma_context(cache_context, engine)
+    contexts = current_dma_contexts()
+    if contexts is not None:
+        # Noted before the call, so the request's flush reaches the context.
+        context = contexts.get(engine, lambda: context)
+    return context.maybe_execute_bulky_transfer(transfer)
 
 
 def maybe_execute_unfull_chunk_transfer(
@@ -263,9 +269,9 @@ def run_step(
         contexts.get(engine, lambda: context).run_step(step)
         return
     context.run_step(step)
-    queued: list[bool] = []
+    queued: list[DMAOutcome] = []
     context.flush(queued.append)
-    if queued != [True]:
+    if queued != [DMAOutcome.OK]:
         raise RuntimeError(
             "This step's kernels are not queued when its transfer returns: "
             "call the transfer inside retrieve_dma_contexts()"

@@ -26,6 +26,7 @@ from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import PrefetchPriority
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.modules.blend.lookup import _CBUnifiedJob
 from lmcache.v1.multiprocess.modules.blend.matcher import (
     BlendTokenRangeMatcher,
@@ -276,10 +277,12 @@ class TestFingerprintJobTuple:
     def test_store_enqueues_request_id(self):
         eng = _make_engine()
         eng._transfer_module = MagicMock()
-        eng._transfer_module.store_with_chunk_mask.return_value = (
-            b"handle",
-            True,
-            [True, True],
+        eng._transfer_module.store_with_chunk_mask.return_value = Deferred.completed(
+            (
+                b"handle",
+                True,
+                [True, True],
+            )
         )
         eng._transfer_module.get_and_touch_context_entry.return_value = None
         eng._pending_fp_lock = threading.Lock()
@@ -301,7 +304,10 @@ class TestFingerprintJobTuple:
             end=512,
         )
 
-        assert _bind(eng, "store")(key, 0, [[0, 1]], b"evt") == (b"handle", True)
+        assert _bind(eng, "store")(key, 0, [[0, 1]], b"evt").result() == (
+            b"handle",
+            True,
+        )
 
         job = eng._fingerprint_queue.get_nowait()
         assert len(job) == 4, "job tuple must carry the request id"

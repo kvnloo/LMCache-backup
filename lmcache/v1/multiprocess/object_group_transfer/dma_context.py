@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Callable
+import enum
 import functools
 import threading
 
@@ -39,6 +40,18 @@ class UnconfirmedDMAError(RuntimeError):
     finished, and must keep the locks and blocks the DMA uses."""
 
 
+class DMAOutcome(enum.IntEnum):
+    """How the transfers of one request ended; a higher value is worse."""
+
+    OK = 0
+    """Every step's kernels are queued behind its bytes."""
+    FAILED = 1
+    """A transfer failed and nothing is in flight: the request failed, its
+    locks and blocks are free."""
+    UNCONFIRMED = 2
+    """A DMA may still be running: as UnconfirmedDMAError."""
+
+
 class DMAContext(ABC):
     """One engine's side of a cache context, having the same lifecycle as
     the owning cache context.
@@ -49,7 +62,9 @@ class DMAContext(ABC):
     Every engine says how it moves a bulky transfer and what it releases;
     it may also move an unfull-chunk object by a path of its own. run_step
     and flush default to on-stream: a step's kernels are queued when
-    run_step returns. An off-stream engine overrides both.
+    run_step returns. An off-stream engine overrides both; inside
+    retrieve_dma_contexts it may also take a bulky transfer and move it
+    after the call returned, reporting at the flush.
     """
 
     def __init__(
@@ -75,6 +90,7 @@ class DMAContext(ABC):
 
         Returns:
             False if nothing was done: the run is then staged per batch.
+            True if it moved the run, or will before its flush reports.
         """
 
     def maybe_execute_unfull_chunk_transfer(
@@ -107,14 +123,15 @@ class DMAContext(ABC):
             step.launch_kernels(self._staging, step.block_ids)
             self._stage(step)
 
-    def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Report when every step's kernels are queued; once per retrieve.
+    def flush(self, on_done: Callable[[DMAOutcome], None]) -> None:
+        """Report how the transfers since the last flush ended; once per
+        request.
 
         Args:
-            on_done: Called once, possibly after flush returns and from
-                another thread: True if all were queued.
+            on_done: Called once, on any thread, possibly after flush
+                returns.
         """
-        on_done(True)
+        on_done(DMAOutcome.OK)
 
     @abstractmethod
     def close(self) -> None:
@@ -128,7 +145,7 @@ class DMAContext(ABC):
 
 
 class RetrieveDMAContexts:
-    """The DMAContexts one retrieve uses: one per engine."""
+    """The DMAContexts one request (retrieve or store) uses: one per engine."""
 
     def __init__(self) -> None:
         self._contexts: dict[TransferEngine, DMAContext] = {}
@@ -149,34 +166,37 @@ class RetrieveDMAContexts:
             self._contexts[engine] = create()
         return self._contexts[engine]
 
-    def flush(self, transfers_ran: bool, on_done: Callable[[bool], None]) -> None:
-        """Flush the contexts, then call on_done once. Call after the last
-        transfer.
+    def flush(
+        self, handler_outcome: DMAOutcome, on_done: Callable[[DMAOutcome], None]
+    ) -> None:
+        """Flush the contexts, then call on_done once with the worst outcome.
+        Call after the last transfer, also when one raised: a context may
+        still have work in flight.
 
         Args:
-            transfers_ran: Whether every transfer ran; if not, nothing is
-                flushed.
-            on_done: Called once, on the thread of the last report: True if
-                every step was queued.
+            handler_outcome: How the transfers ended for the caller: OK if
+                none raised.
+            on_done: Called once, on any thread, possibly after flush
+                returns.
         """
         contexts = list(self._contexts.values())
-        if not transfers_ran or not contexts:
-            on_done(transfers_ran)
+        if not contexts:
+            on_done(handler_outcome)
             return
         unreported = set(range(len(contexts)))
-        results: list[bool] = []
+        outcomes: list[DMAOutcome] = [handler_outcome]
         lock = threading.Lock()
 
-        def context_done(index: int, result: bool) -> None:
+        def context_done(index: int, outcome: DMAOutcome) -> None:
             # A context that reports twice must not stand in for another.
             with lock:
                 if index not in unreported:
                     return
                 unreported.discard(index)
-                results.append(result)
+                outcomes.append(outcome)
                 last = not unreported
             if last:
-                on_done(all(results))
+                on_done(max(outcomes))
 
         for index, context in enumerate(contexts):
             context.flush(functools.partial(context_done, index))
@@ -189,11 +209,11 @@ _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(
 
 @contextmanager
 def retrieve_dma_contexts() -> Iterator[RetrieveDMAContexts]:
-    """Open the contexts of one retrieve; its transfers run inside, on this
+    """Open the contexts of one request; its transfers run inside, on this
     thread.
 
     Yields:
-        The retrieve's contexts.
+        The request's contexts.
     """
     contexts = RetrieveDMAContexts()
     token = _current_dma_contexts.set(contexts)
@@ -204,7 +224,7 @@ def retrieve_dma_contexts() -> Iterator[RetrieveDMAContexts]:
 
 
 def current_dma_contexts() -> RetrieveDMAContexts | None:
-    """Return the contexts of this thread's retrieve.
+    """Return the contexts of this thread's request.
 
     Returns:
         The contexts, or None outside retrieve_dma_contexts.

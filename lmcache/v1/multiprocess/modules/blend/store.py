@@ -25,6 +25,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.modules.blend.read_set import (
     _classify_cb_read_groups,
     _per_rank_read_groups,
@@ -71,7 +72,7 @@ class StoreMixin:
         instance_id: int,
         gpu_block_ids: list[list[int]],
         event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
+    ) -> Deferred[tuple[bytes, bool]]:
         """Paged store, then register the stored chunks as match fingerprints.
 
         Delegates the KV write to ``LMCacheDrivenTransfer.store``, then
@@ -80,8 +81,9 @@ class StoreMixin:
         logged, never raised — they do not affect store correctness.
 
         Returns:
-            The underlying ``LMCacheDrivenTransfer.store`` result
-            (event handle, success).
+            A Deferred of the underlying ``LMCacheDrivenTransfer.store``
+            result (event handle, success). The fingerprints are enqueued
+            when the store completes, on the thread that completes it.
         """
         extra: dict[str, Any] = {}
         if getattr(self, "_dedup_content_kv", False):
@@ -115,94 +117,105 @@ class StoreMixin:
             logger.debug(
                 "CB fingerprint groups unresolved for instance %d", instance_id
             )
-        handle, store_ok, stored_mask = self._transfer_module.store_with_chunk_mask(
-            key, instance_id, gpu_block_ids, event_ipc_handle, **extra
-        )
-        result = (handle, store_ok)
-        skip = extra.get("skip_chunks")
-        if skip:
-            # A skipped chunk was not stored by this request. The mask says so
-            # only when it checks some group; with every read group shared
-            # across ranks it checks none.
-            stored_mask = [
-                m and not (i < len(skip) and skip[i]) for i, m in enumerate(stored_mask)
-            ]
+        skip: list[bool] | None = extra.get("skip_chunks")
 
-        # The matcher is engine-shared; only worker 0 registers.
-        if key.worker_id not in (0, None):
+        def register_stored(
+            reply: tuple[bytes, bool, list[bool]],
+        ) -> tuple[bytes, bool]:
+            """Enqueue the fingerprints of the store's committed chunks;
+            return its (event handle, success)."""
+            handle, store_ok, stored_mask = reply
+            result = (handle, store_ok)
+            if skip:
+                # A skipped chunk was not stored by this request. The mask says so
+                # only when it checks some group; with every read group shared
+                # across ranks it checks none.
+                stored_mask = [
+                    m and not (i < len(skip) and skip[i])
+                    for i, m in enumerate(stored_mask)
+                ]
+
+            # The matcher is engine-shared; only worker 0 registers.
+            if key.worker_id not in (0, None):
+                return result
+
+            # Stream-ordered enqueue via the device host-func dispatcher: the
+            # completion fires at this stream position (after the L1-commit
+            # callback, else lookups drop the whole group as stale) without
+            # acquiring the GIL on the driver thread.
+            chunk_hashes: list[bytes] = []
+            tokens_in_range: list[int] = []
+            try:
+                session = self._ctx.session_manager.get_or_create(key.request_id)
+                # Request-end cleanup may have replaced the session; re-set tokens
+                # (idempotent if it survived, corrective if not).
+                session.set_tokens(key.token_bytes)
+                chunk_hashes = [
+                    TokenHasher.hash_to_bytes(h)
+                    for h in session.get_hashes(key.start, key.end)
+                ]
+                if not chunk_hashes:
+                    return result
+                # Record prompts whose KV was stored, for the reorder planner.
+                if getattr(self, "_prompt_store", None) is not None and any(
+                    stored_mask
+                ):
+                    self._record_prompt(key, session)
+                tokens_in_range = unpack_token_ids(
+                    key.token_bytes[key.start * TOKEN_STRIDE : key.end * TOKEN_STRIDE]
+                )
+
+                # Register only committed chunks: a fingerprint for a skipped
+                # chunk would advertise content that was never persisted.
+                def _stored(i: int) -> bool:
+                    return stored_mask[i] if i < len(stored_mask) else False
+
+                jobs: list[FpJob] = []
+                chunk_size = self._ctx.default_chunk_size
+                run_start: int | None = None
+                for i in range(len(chunk_hashes) + 1):
+                    if i < len(chunk_hashes) and _stored(i):
+                        if run_start is None:
+                            run_start = i
+                        continue
+                    if run_start is None:
+                        continue
+                    jobs.append(
+                        (
+                            tokens_in_range[run_start * chunk_size : i * chunk_size],
+                            chunk_hashes[run_start:i],
+                            key.start + run_start * chunk_size,
+                            key.request_id,
+                        )
+                    )
+                    run_start = None
+                if not jobs:
+                    return result
+
+                with self._pending_fp_lock:
+                    for _, hashes, _, _ in jobs:
+                        self._pending_fp_hashes.update(hashes)
+                entry = self._transfer_module.get_and_touch_context_entry(instance_id)
+                gpu_ctx = entry.cache_context if entry is not None else None
+                for job in jobs:
+                    if gpu_ctx is not None and gpu_ctx.cupy_stream is not None:
+                        submit_callback_to_stream(
+                            gpu_ctx.cupy_stream, CB_FINGERPRINTS_KIND, job
+                        )
+                    else:
+                        self._fingerprint_queue.put_nowait(job)
+            except Exception:
+                logger.exception(
+                    "CB fingerprint enqueue failed for request %s "
+                    "(does not affect store correctness)",
+                    key.request_id,
+                )
+
             return result
 
-        # Stream-ordered enqueue via the device host-func dispatcher: the
-        # completion fires at this stream position (after the L1-commit
-        # callback, else lookups drop the whole group as stale) without
-        # acquiring the GIL on the driver thread.
-        chunk_hashes: list[bytes] = []
-        tokens_in_range: list[int] = []
-        try:
-            session = self._ctx.session_manager.get_or_create(key.request_id)
-            # Request-end cleanup may have replaced the session; re-set tokens
-            # (idempotent if it survived, corrective if not).
-            session.set_tokens(key.token_bytes)
-            chunk_hashes = [
-                TokenHasher.hash_to_bytes(h)
-                for h in session.get_hashes(key.start, key.end)
-            ]
-            if not chunk_hashes:
-                return result
-            # Record prompts whose KV was stored, for the reorder planner.
-            if getattr(self, "_prompt_store", None) is not None and any(stored_mask):
-                self._record_prompt(key, session)
-            tokens_in_range = unpack_token_ids(
-                key.token_bytes[key.start * TOKEN_STRIDE : key.end * TOKEN_STRIDE]
-            )
-
-            # Register only committed chunks: a fingerprint for a skipped
-            # chunk would advertise content that was never persisted.
-            def _stored(i: int) -> bool:
-                return stored_mask[i] if i < len(stored_mask) else False
-
-            jobs: list[FpJob] = []
-            chunk_size = self._ctx.default_chunk_size
-            run_start: int | None = None
-            for i in range(len(chunk_hashes) + 1):
-                if i < len(chunk_hashes) and _stored(i):
-                    if run_start is None:
-                        run_start = i
-                    continue
-                if run_start is None:
-                    continue
-                jobs.append(
-                    (
-                        tokens_in_range[run_start * chunk_size : i * chunk_size],
-                        chunk_hashes[run_start:i],
-                        key.start + run_start * chunk_size,
-                        key.request_id,
-                    )
-                )
-                run_start = None
-            if not jobs:
-                return result
-
-            with self._pending_fp_lock:
-                for _, hashes, _, _ in jobs:
-                    self._pending_fp_hashes.update(hashes)
-            entry = self._transfer_module.get_and_touch_context_entry(instance_id)
-            gpu_ctx = entry.cache_context if entry is not None else None
-            for job in jobs:
-                if gpu_ctx is not None and gpu_ctx.cupy_stream is not None:
-                    submit_callback_to_stream(
-                        gpu_ctx.cupy_stream, CB_FINGERPRINTS_KIND, job
-                    )
-                else:
-                    self._fingerprint_queue.put_nowait(job)
-        except Exception:
-            logger.exception(
-                "CB fingerprint enqueue failed for request %s "
-                "(does not affect store correctness)",
-                key.request_id,
-            )
-
-        return result
+        return self._transfer_module.store_with_chunk_mask(
+            key, instance_id, gpu_block_ids, event_ipc_handle, **extra
+        ).then(register_stored)
 
     def _record_prompt(self, key: IPCCacheServerKey, session: Any) -> None:
         """Remember a stored prompt for the reorder planner. The chain starts

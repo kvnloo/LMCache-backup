@@ -59,6 +59,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAOutcome,
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
@@ -207,7 +208,7 @@ class _RetrieveCompletion:
         event_backend: Records and exports event.
         event: The completion event, recorded behind the last kernel.
         read_completion: Releases the retrieve's read locks; None if it
-            holds none or must keep them.
+            holds none.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -228,7 +229,7 @@ class _RetrieveCompletion:
         default_factory=threading.Lock, init=False, repr=False
     )
 
-    def finish(self, succeeded: bool) -> None:
+    def finish(self, outcome: DMAOutcome) -> None:
         """Complete the retrieve: record the event behind the last kernel,
         release the read locks, publish the end event and answer.
 
@@ -238,9 +239,14 @@ class _RetrieveCompletion:
         reply, and the read locks are released even if the event cannot be
         recorded.
 
+        UNCONFIRMED keeps the read locks, and the reply is an
+        UnconfirmedDMAError in place of the event: a copy may still run.
+
         Args:
-            succeeded: Whether the blocks will hold the cached bytes.
+            outcome: How the transfers ended; OK if the blocks will hold
+                the cached bytes.
         """
+        succeeded = outcome is DMAOutcome.OK
         # The lock covers the work queued on the stream, so a second caller
         # (close failing the retrieve) returns only once that work is queued.
         # The reply is set after it, so the Deferred's callbacks run unlocked.
@@ -266,7 +272,10 @@ class _RetrieveCompletion:
                     except Exception as error:
                         logger.exception("Cannot record the completion event")
                         failure = error
-                    if self.read_completion is not None:
+                    if (
+                        self.read_completion is not None
+                        and outcome is not DMAOutcome.UNCONFIRMED
+                    ):
                         submit_callback_to_stream(
                             cache_context.cupy_stream,
                             "finish_read_by_owner",
@@ -282,6 +291,8 @@ class _RetrieveCompletion:
                 # Unanswered, the client's later requests would wait.
                 logger.exception("Cannot complete the retrieve")
                 failure = error
+        if outcome is DMAOutcome.UNCONFIRMED:
+            failure = UnconfirmedDMAError("A retrieve's DMA may still be running")
         if failure is not None:
             self.response.set_exception(failure)
             return
@@ -292,6 +303,143 @@ class _RetrieveCompletion:
                 time.perf_counter() - self.started_at,
             )
         self.response.set_result((handle, succeeded))
+
+
+@dataclass(eq=False)
+class _StoreCompletion:
+    """Completes one store and answers its request, once.
+
+    Attributes:
+        cache_context: Where the store's work is queued; dropped once
+            finished, so a late caller does not keep it alive.
+        event_backend: Records and exports event.
+        event: The completion event, recorded behind the last copy.
+        l1_owners: Owner of each reserved key.
+        event_bus: Publishes MP_STORE_END.
+        session_id: The request id.
+        end_event_metadata: Static MP_STORE_END metadata; finish adds
+            stored_count, total_bytes and num_tokens.
+        stored_count: Objects committed if every copy succeeds.
+        total_bytes: Their bytes.
+        num_tokens: Their tokens.
+        stored_mask: The reply's mask if every copy succeeds.
+        requested_tokens: Tokens the request asked to store.
+        started_at: time.perf_counter() when the store started.
+        response: The reply: (event handle, succeeded, stored mask).
+    """
+
+    cache_context: BaseCacheContext | None
+    event_backend: EventIPCBackend
+    event: object
+    l1_owners: dict[ObjectKey, int]
+    event_bus: EventBus
+    session_id: str
+    end_event_metadata: dict[str, Any]
+    stored_count: int
+    total_bytes: int
+    num_tokens: int
+    stored_mask: list[bool]
+    requested_tokens: int
+    started_at: float
+    response: Deferred[tuple[bytes, bool, list[bool]]] = field(
+        default_factory=Deferred, init=False
+    )
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+
+    def finish(self, outcome: DMAOutcome) -> None:
+        """Complete the store: record the event behind the last copy, commit
+        or abort the reservations, publish the end event and answer.
+
+        The only place a store is completed. Any thread may call it; only
+        the first call has an effect, and a later one returns once the first
+        has queued its work. It does not raise: an error becomes the reply.
+
+        OK commits the reserved objects. FAILED aborts them: all or nothing.
+        UNCONFIRMED keeps the reservations, and the reply is an
+        UnconfirmedDMAError in place of the event: a write may still land
+        in the reserved space.
+
+        Args:
+            outcome: How the transfers ended.
+        """
+        # The lock covers the work queued on the stream, so a second caller
+        # (close failing the store) returns only once that work is queued.
+        # The reply is set after it, so the Deferred's callbacks run unlocked.
+        with self._lock:
+            cache_context, self.cache_context = self.cache_context, None
+            if cache_context is None:
+                return
+            failure: Exception | None = None
+            handle = b""
+            succeeded = False
+            num_tokens = 0
+            try:
+                with (
+                    torch_dev.device(cache_context.device),
+                    torch_dev.stream(cache_context.stream),
+                ):
+                    try:
+                        self.event_backend.record_event(
+                            self.event, cache_context.stream
+                        )
+                        handle = self.event_backend.export_event(
+                            self.event, cache_context.device
+                        )
+                    except Exception as error:
+                        logger.exception("Cannot record the completion event")
+                        failure = error
+                    succeeded = outcome is DMAOutcome.OK and failure is None
+                    stored_count = self.stored_count if succeeded else 0
+                    if outcome is DMAOutcome.UNCONFIRMED:
+                        failure = UnconfirmedDMAError(
+                            "A store's DMA may still be running"
+                        )
+                    elif stored_count:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream, "finish_write", self.l1_owners
+                        )
+                    elif self.l1_owners:
+                        # Abort after the partial copies drain, not at write TTL.
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream, "abort_write", self.l1_owners
+                        )
+                    num_tokens = self.num_tokens if stored_count else 0
+                    self.event_bus.publish_on_stream(
+                        cache_context.cupy_stream,
+                        Event(
+                            event_type=EventType.MP_STORE_END,
+                            session_id=self.session_id,
+                            metadata={
+                                **self.end_event_metadata,
+                                "stored_count": stored_count,
+                                "total_bytes": self.total_bytes if stored_count else 0,
+                                "num_tokens": num_tokens,
+                            },
+                        ),
+                    )
+            except Exception as error:
+                # Unanswered, the client's later requests would wait.
+                logger.exception("Cannot complete the store")
+                failure = error
+        if failure is not None:
+            self.response.set_exception(failure)
+            return
+        if num_tokens:
+            logger.info(
+                "Stored %d of %d requested tokens in %.3f seconds",
+                num_tokens,
+                self.requested_tokens,
+                time.perf_counter() - self.started_at,
+            )
+        self.response.set_result(
+            (
+                handle,
+                succeeded,
+                self.stored_mask if succeeded else [False] * len(self.stored_mask),
+            )
+        )
 
 
 @dataclass
@@ -333,71 +481,77 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
-    _running_retrieves: int = field(default=0, init=False, repr=False)
-    _pending_retrieves: list[_RetrieveCompletion] = field(
+    _running_requests: int = field(default=0, init=False, repr=False)
+    _pending_requests: list["_RetrieveCompletion | _StoreCompletion"] = field(
         default_factory=list, init=False, repr=False
     )
     _closed: bool = field(default=False, init=False, repr=False)
-    _retrieves_changed: threading.Condition = field(
+    _requests_changed: threading.Condition = field(
         default_factory=threading.Condition, init=False, repr=False
     )
 
     @contextmanager
-    def running_retrieve(self) -> Iterator[bool]:
-        """Run a retrieve's device work inside; close waits for it.
+    def running_request(self) -> Iterator[bool]:
+        """Run a retrieve's or store's device work inside; close waits for it.
 
         Yields:
             False if the entry is closed: the handler must then not use the
             cache context.
         """
-        with self._retrieves_changed:
+        with self._requests_changed:
             admitted = not self._closed
             if admitted:
-                self._running_retrieves += 1
+                self._running_requests += 1
         if not admitted:
             yield False
             return
         try:
             yield True
         finally:
-            with self._retrieves_changed:
-                self._running_retrieves -= 1
-                self._retrieves_changed.notify_all()
+            with self._requests_changed:
+                self._running_requests -= 1
+                self._requests_changed.notify_all()
 
-    def add_pending_retrieve(self, completion: _RetrieveCompletion) -> None:
-        """Have close fail a retrieve that is still pending then. Call inside
-        running_retrieve.
+    def add_pending_request(
+        self, completion: "_RetrieveCompletion | _StoreCompletion"
+    ) -> None:
+        """Have close fail a retrieve or store that is still pending then.
+        Call inside running_request.
 
         Args:
-            completion: The retrieve's completion.
+            completion: The request's completion.
         """
-        with self._retrieves_changed:
-            self._pending_retrieves = [
+        with self._requests_changed:
+            self._pending_requests = [
                 pending
-                for pending in self._pending_retrieves
+                for pending in self._pending_requests
                 if not pending.response.query()
             ]
-            self._pending_retrieves.append(completion)
+            self._pending_requests.append(completion)
 
     def close(self) -> None:
-        """Wait for running retrieve handlers, fail the retrieves still
-        pending, then close the cache context.
+        """Wait for running handlers, close the DMA contexts, fail the
+        requests still pending, then close the cache context.
 
-        Their replies are (event handle, False) and their read locks are
-        released before the context goes away.
+        A DMA context reports what it still had in flight as it closes, so
+        only a request no context will report is failed here: its reply is
+        a failure, and its read locks or write reservations are released
+        before the context goes away.
         """
-        with self._retrieves_changed:
+        with self._requests_changed:
             self._closed = True
-            while not self._retrieves_changed.wait_for(
-                lambda: self._running_retrieves == 0, timeout=_CLOSE_WAIT_LOG_S
+            while not self._requests_changed.wait_for(
+                lambda: self._running_requests == 0, timeout=_CLOSE_WAIT_LOG_S
             ):
                 logger.warning(
-                    "Closing a cache context waits for %d retrieve handler(s)",
-                    self._running_retrieves,
+                    "Closing a cache context waits for %d request handler(s)",
+                    self._running_requests,
                 )
-            pending, self._pending_retrieves = self._pending_retrieves, []
+        self.cache_context.close_dma_contexts()
+        with self._requests_changed:
+            pending, self._pending_requests = self._pending_requests, []
         for completion in pending:
-            completion.finish(False)
+            completion.finish(DMAOutcome.FAILED)
         self.cache_context.close()
 
 
@@ -973,12 +1127,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         instance_id: int,
         gpu_block_ids: list[list[int]],
         event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
+    ) -> Deferred[tuple[bytes, bool]]:
         """Store the GPU KV cache blocks to CPU; see store_with_chunk_mask."""
-        handle, ok, _ = self.store_with_chunk_mask(
+        return self.store_with_chunk_mask(
             key, instance_id, gpu_block_ids, event_ipc_handle
-        )
-        return handle, ok
+        ).then(lambda reply: (reply[0], reply[1]))
 
     def store_with_chunk_mask(
         self,
@@ -988,7 +1141,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_ipc_handle: bytes,
         skip_chunks: list[bool] | None = None,
         mask_object_groups: Sequence[int] | None = None,
-    ) -> tuple[bytes, bool, list[bool]]:
+    ) -> Deferred[tuple[bytes, bool, list[bool]]]:
         """Store the GPU KV cache blocks to CPU.
 
         Args:
@@ -1005,13 +1158,18 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 groups passes those.
 
         Returns:
-            A tuple where the first element is the IPC handle of the event
-            that signals the completion of the store operation, and the second
-            element indicates whether the store operation completed without a
-            fatal error (not whether every requested chunk was stored; see
-            Notes). The event handle is empty when no device work was submitted.
-            The third element marks per chunk whether every object group in
-            ``mask_object_groups`` (default: every object group) committed it.
+            A Deferred of a tuple where the first element is the IPC handle of
+            the event that signals the completion of the store operation, and
+            the second element indicates whether the store operation completed
+            without a fatal error (not whether every requested chunk was
+            stored; see Notes). The event handle is empty when no device work
+            was submitted. The third element marks per chunk whether every
+            object group in ``mask_object_groups`` (default: every object
+            group) committed it. It completes once the outcome of every copy
+            is known: before this method returns, unless a DMA context reports
+            later. Its exception is an error recording the event, or
+            UnconfirmedDMAError if a copy may still run; the reservations are
+            then kept.
 
         Raises:
             RuntimeError: If the backend does not support IPC event handles.
@@ -1044,7 +1202,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "Rejecting STORE for unregistered GPU instance ID %d",
                 instance_id,
             )
-            return b"", False, []
+            return Deferred.completed((b"", False, []))
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1078,10 +1236,18 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
         )
 
-        with (
-            torch_dev.device(cache_context.device),
-            torch_dev.stream(cache_context.stream),
-        ):
+        with ExitStack() as scope:
+            if not scope.enter_context(entry.running_request()):
+                # Closed meanwhile: answer as for an unregistered instance,
+                # without touching the cache context.
+                logger.warning(
+                    "Rejecting STORE for unregistered GPU instance ID %d",
+                    instance_id,
+                )
+                return Deferred.completed((b"", False, []))
+            scope.enter_context(torch_dev.device(cache_context.device))
+            scope.enter_context(torch_dev.stream(cache_context.stream))
+            dma_contexts = scope.enter_context(retrieve_dma_contexts())
             event = event_backend.create_event(cache_context.device)
 
             # Fail closed: every LMCache group must have block IDs covering all
@@ -1106,10 +1272,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     blocks_per_chunk,
                 )
                 event_backend.record_event(event, cache_context.stream)
-                return (
-                    event_backend.export_event(event, cache_context.device),
-                    False,
-                    [],
+                return Deferred.completed(
+                    (
+                        event_backend.export_event(event, cache_context.device),
+                        False,
+                        [],
+                    )
                 )
 
             # Chunks whose block ids are all the null block (e.g. align-mode
@@ -1180,7 +1348,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # Captured before any copy runs, so a failed store aborts per owner.
             l1_owners: dict[ObjectKey, int] = {}
             total_bytes: int = 0
-            store_succeeded = False
+            handler_outcome = DMAOutcome.FAILED
             try:
                 for obj_group_id in range(num_object_groups):
                     obj_keys = obj_keys_per_obj_group[obj_group_id]
@@ -1242,98 +1410,72 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     all_dict.update(unfull_reserved)
                     total_bytes += unfull_copied_bytes
 
-                store_succeeded = True
+                handler_outcome = DMAOutcome.OK
             except UnconfirmedDMAError:
-                # A write may still land in the reserved slab space: keep the
-                # reservations rather than abort them.
-                l1_owners = {}
-                raise
+                # A write may still land in the reserved slab space: the
+                # reservations are kept, not aborted.
+                logger.exception("A store's DMA may still be running")
+                handler_outcome = DMAOutcome.UNCONFIRMED
             except Exception:
                 logger.exception("Cannot store keys due to exception")
             finally:
-                event_backend.record_event(event, cache_context.stream)
-                # Fail closed: commit the reserved objects only when every chunk
-                # copied successfully; otherwise the whole store is skipped.
-                stored_count = len(all_dict) if store_succeeded else 0
-                if stored_count:
-                    submit_callback_to_stream(
-                        cache_context.cupy_stream,
-                        "finish_write",
-                        l1_owners,
-                    )
-                else:
-                    total_bytes = 0
-                    if l1_owners:
-                        # Abort after the partial copies drain, not at write TTL.
-                        submit_callback_to_stream(
-                            cache_context.cupy_stream, "abort_write", l1_owners
-                        )
-                # Report only chunks that actually stored, plus the unfull
-                # chunk's tokens when every object group stored it.
-                stored_chunks = (
-                    sum(
-                        any(keys[i] in all_dict for keys in obj_keys_per_obj_group)
-                        for i in range(num_chunks)
-                    )
-                    if stored_count
-                    else 0
+                # Fail closed: the reserved objects are committed only when
+                # every chunk copied successfully; otherwise the whole store
+                # is skipped. Report only chunks that actually stored, plus
+                # the unfull chunk's tokens when every object group stored it.
+                stored_chunks = sum(
+                    any(keys[i] in all_dict for keys in obj_keys_per_obj_group)
+                    for i in range(num_chunks)
                 )
                 num_tokens = stored_chunks * chunk_size
-                if (
-                    stored_count
-                    and unfull_obj_keys
-                    and all(k in all_dict for k in unfull_obj_keys)
-                ):
+                if unfull_obj_keys and all(k in all_dict for k in unfull_obj_keys):
                     num_tokens += key.end % chunk_size
-                self._ctx.event_bus.publish_on_stream(
-                    cache_context.cupy_stream,
-                    Event(
-                        event_type=EventType.MP_STORE_END,
-                        session_id=key.request_id,
-                        metadata={
-                            "stored_count": stored_count,
-                            "device": str(cache_context.device),
-                            "engine_id": instance_id,
-                            "model_name": model_name,
-                            "total_bytes": total_bytes,
-                            "num_tokens": num_tokens,
-                            "transfer_key": transfer_key,
-                        },
-                    ),
+                # A chunk is stored only when every checked object group
+                # committed its key.
+                mask_gids = (
+                    range(num_object_groups)
+                    if mask_object_groups is None
+                    else [g for g in mask_object_groups if 0 <= g < num_object_groups]
                 )
-
-        ed = time.perf_counter()
-        if num_tokens:
-            logger.info(
-                "Stored %d of %d requested tokens in %.3f seconds",
-                num_tokens,
-                num_chunks * chunk_size
-                + (key.end % chunk_size if unfull_obj_keys else 0),
-                ed - st,
-            )
-
-        # A chunk is stored only when every checked object group committed
-        # its key.
-        mask_gids = (
-            range(num_object_groups)
-            if mask_object_groups is None
-            else [g for g in mask_object_groups if 0 <= g < num_object_groups]
-        )
-        stored_mask = [
-            store_succeeded
-            and all(obj_keys_per_obj_group[g][i] in all_dict for g in mask_gids)
-            for i in range(num_chunks)
-        ]
-        if unfull_obj_keys:
-            stored_mask.append(
-                store_succeeded
-                and all(unfull_obj_keys[g] in all_dict for g in mask_gids)
-            )
-        return (
-            event_backend.export_event(event, cache_context.device),
-            store_succeeded,
-            stored_mask,
-        )
+                stored_mask = [
+                    all(obj_keys_per_obj_group[g][i] in all_dict for g in mask_gids)
+                    for i in range(num_chunks)
+                ]
+                if unfull_obj_keys:
+                    stored_mask.append(
+                        all(unfull_obj_keys[g] in all_dict for g in mask_gids)
+                    )
+                completion = _StoreCompletion(
+                    cache_context=cache_context,
+                    event_backend=event_backend,
+                    event=event,
+                    l1_owners=l1_owners,
+                    event_bus=self._ctx.event_bus,
+                    session_id=key.request_id,
+                    end_event_metadata={
+                        "device": str(cache_context.device),
+                        "engine_id": instance_id,
+                        "model_name": model_name,
+                        "transfer_key": transfer_key,
+                    },
+                    stored_count=len(all_dict),
+                    total_bytes=total_bytes,
+                    num_tokens=num_tokens,
+                    stored_mask=stored_mask,
+                    requested_tokens=num_chunks * chunk_size
+                    + (key.end % chunk_size if unfull_obj_keys else 0),
+                    started_at=st,
+                )
+                entry.add_pending_request(completion)
+                # finish runs once, when the last context reports: now, or
+                # after this handler returned.
+                try:
+                    dma_contexts.flush(handler_outcome, completion.finish)
+                except Exception:
+                    # A context that raised will not report.
+                    logger.exception("Cannot flush the store's DMA contexts")
+                    completion.finish(DMAOutcome.FAILED)
+        return completion.response
 
     def _create_cache_context(
         self,
@@ -1465,7 +1607,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
 
         with ExitStack() as scope:
-            if not scope.enter_context(entry.running_retrieve()):
+            if not scope.enter_context(entry.running_request()):
                 # Closed meanwhile: answer as for an unregistered instance,
                 # without touching the cache context.
                 logger.warning(
@@ -1582,7 +1724,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 retained_keys, read_owners
             )
             total_bytes = 0
-            retrieve_succeeded = True
+            handler_outcome = DMAOutcome.OK
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1597,7 +1739,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
                     if not window_objs or found_keys != in_window_keys:
                         logger.error("Some keys not found during retrieve!")
-                        retrieve_succeeded = False
+                        handler_outcome = DMAOutcome.FAILED
                         break
 
                     total_bytes += sum(mo.get_size() for mo in window_objs)
@@ -1614,7 +1756,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         block_ids_host=gpu_block_ids,
                     )
                     prefetched_keys.extend(in_window_keys)
-                if retrieve_succeeded and unfull_retained_keys:
+                if handler_outcome is DMAOutcome.OK and unfull_retained_keys:
                     total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
                         key,
@@ -1630,14 +1772,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
                     prefetched_keys.extend(unfull_retained_keys)
             except UnconfirmedDMAError:
-                # The copy may still run: keep the read locks, and raise so
-                # the engine gets an error, not the completion event.
-                retained_keys = []
-                retrieve_succeeded = False
-                raise
+                # The copy may still run: the read locks are kept and the
+                # engine gets an error, not the completion event.
+                logger.exception("A retrieve's DMA may still be running")
+                handler_outcome = DMAOutcome.UNCONFIRMED
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
-                retrieve_succeeded = False
+                handler_outcome = DMAOutcome.FAILED
             finally:
                 completion = _RetrieveCompletion(
                     cache_context=cache_context,
@@ -1666,15 +1807,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     ),
                     started_at=st,
                 )
-                entry.add_pending_retrieve(completion)
+                entry.add_pending_request(completion)
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
                 try:
-                    dma_contexts.flush(retrieve_succeeded, completion.finish)
+                    dma_contexts.flush(handler_outcome, completion.finish)
                 except Exception:
                     # A context that raised will not report.
                     logger.exception("Cannot flush the retrieve's DMA contexts")
-                    completion.finish(False)
+                    completion.finish(DMAOutcome.FAILED)
         return completion.response
 
     def _publish_token_bindings(

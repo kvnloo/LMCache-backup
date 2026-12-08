@@ -116,7 +116,7 @@ def test_store_copies_only_through_the_cache_context(monkeypatch):
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
-    )
+    ).result()
 
     assert ok
     assert _copies(cache_context) == [(0, _D2H), (1, _D2H)]
