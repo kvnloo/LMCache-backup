@@ -68,6 +68,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         release=order.append,
         in_transfer=None,
         resolving=None,
+        may_overlap=False,
     )
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", NoopDispatcher)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda c, b: b)
@@ -163,6 +164,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
 
         def flush(self, on_done: Callable[[DMAOutcome], None]) -> None:
             state.flush(on_done)
+
+        def requests_may_overlap(self) -> bool:
+            return state.may_overlap
 
     off_stream = _Context(MagicMock(), cache_context)
     cache_context.dma_context = lambda kind: (
@@ -421,6 +425,21 @@ def test_a_retrieve_whose_copy_may_still_run_keeps_its_read_locks(harness) -> No
 
 
 _STORE_END = EventType.MP_STORE_END
+
+
+@pytest.mark.parametrize("request_kind", ["retrieve", "store"])
+@pytest.mark.parametrize("may_overlap", [True, False])
+def test_a_pending_request_lets_the_next_start_only_if_its_contexts_do(
+    harness, request_kind, may_overlap
+) -> None:
+    """The client's next request waits for the reply unless every context
+    with work in flight takes overlapping requests."""
+    harness.state.flush = lambda on_done: None
+    harness.state.may_overlap = may_overlap
+    harness.handed_off.append(_step())
+    response = getattr(harness, request_kind)()
+    assert not response.query()
+    assert response.overlap_allowed is may_overlap
 
 
 def test_a_store_commits_when_its_last_context_reports(harness) -> None:

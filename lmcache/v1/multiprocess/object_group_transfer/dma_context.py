@@ -133,6 +133,15 @@ class DMAContext(ABC):
         """
         on_done(DMAOutcome.OK)
 
+    def requests_may_overlap(self) -> bool:
+        """Whether the client's next request may start before this
+        context's flush reported.
+
+        Returns:
+            False unless the engine keeps the requests' work apart itself.
+        """
+        return False
+
     @abstractmethod
     def close(self) -> None:
         """Release what the engine holds; called once, by the cache context."""
@@ -200,6 +209,17 @@ class RetrieveDMAContexts:
 
         for index, context in enumerate(contexts):
             context.flush(functools.partial(context_done, index))
+
+    def requests_may_overlap(self) -> bool:
+        """Whether every context of the request takes the client's next
+        request before its flush reported.
+
+        Returns:
+            False if one of them does not.
+        """
+        return all(
+            context.requests_may_overlap() for context in self._contexts.values()
+        )
 
 
 _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(

@@ -600,6 +600,67 @@ def test_the_runs_of_one_request_share_the_slots(setup):
     assert len(set(slots)) == 4 and MAIN not in slots
 
 
+def _queue_two_requests(setup: Setup, context, objects) -> tuple[Flushed, Flushed]:
+    """Two chunks each: the first request on slot streams 101 and 102."""
+    first, second = Flushed(), Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects[:2], H2D)
+        contexts.flush(DMAOutcome.OK, first)
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, [None] * 2 + objects[2:], H2D, skip=2 * CHUNK)
+        contexts.flush(DMAOutcome.OK, second)
+    return first, second
+
+
+def test_the_next_request_starts_while_the_previous_one_is_in_the_slots(setup):
+    """Its chunks take the free slots; each request reports for itself."""
+    _start_slab()
+    context = setup.cache_context()
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    assert nvme.requests_may_overlap()
+    objects = _objects(4)
+    stored = _stored(setup, context, objects)
+    setup.streams.held = {101, 102}
+    first, second = _queue_two_requests(setup, context, objects)
+    assert setup.streams.waiting.wait(WAIT_S)
+    assert first.outcomes == []
+    assert _waits(setup.log, 103) == {MAIN} and _waits(setup.log, 104) == {MAIN}
+    setup.streams.release.set()
+    assert first.wait() is DMAOutcome.OK and second.wait() is DMAOutcome.OK
+    assert torch.equal(setup.kv[:4], stored)
+
+
+def test_a_failed_read_fails_every_request_with_a_chunk_in_the_slots(setup):
+    """The slots are drained, so the next request's reads are lost with it:
+    nothing of either is scattered. The request after them overlaps again."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(4)
+    _stored(setup, context, objects)
+    setup.backend.slab.short_by = 100
+    setup.backend.slab.short_at = {objects[0].slab_offset}
+    setup.streams.held = {101, 102}
+    first, second = _queue_two_requests(setup, context, objects)
+    assert setup.streams.waiting.wait(WAIT_S)
+    setup.streams.release.set()
+    assert first.wait() is DMAOutcome.FAILED and second.wait() is DMAOutcome.FAILED
+    assert _kernels(setup.log) == []
+    setup.backend.slab.short_by = 0
+    setup.streams.held = set()
+    again = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAOutcome.OK, again)
+    assert again.wait() is DMAOutcome.OK
+    assert setup.ordered == []
+
+
+def test_without_slot_streams_requests_do_not_overlap(setup):
+    _start_slab(0)
+    nvme = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
+    assert not nvme.requests_may_overlap()
+
+
 def test_a_queued_run_keeps_its_own_block_ids(setup, monkeypatch):
     """The cache context restages its block id buffer while the run waits."""
     _start_slab()

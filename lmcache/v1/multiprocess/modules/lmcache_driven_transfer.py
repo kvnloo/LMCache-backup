@@ -1475,6 +1475,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # A context that raised will not report.
                     logger.exception("Cannot flush the store's DMA contexts")
                     completion.finish(DMAOutcome.FAILED)
+        if not completion.response.query() and dma_contexts.requests_may_overlap():
+            completion.response.allow_overlap()
         return completion.response
 
     def _create_cache_context(
@@ -1816,6 +1818,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # A context that raised will not report.
                     logger.exception("Cannot flush the retrieve's DMA contexts")
                     completion.finish(DMAOutcome.FAILED)
+        if not completion.response.query() and dma_contexts.requests_may_overlap():
+            completion.response.allow_overlap()
         return completion.response
 
     def _publish_token_bindings(

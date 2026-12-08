@@ -164,7 +164,6 @@ today, so that body can become
 
 - A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
 - Overlap across the cache contexts of one slab (TP ranks): #5701 planned it as its part 2.
-- Overlap across the requests of one engine: a pending reply holds the client's affinity key, so the next request's chunks cannot join the slot window yet.
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.
 
 ## NVMe DMA: overlapped aligned I/O
@@ -198,17 +197,26 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   the cache context's stream (a stream event; no stream waits for a slot
   stream). A read is checked (`synchronize_and_check`), then scattered and
   waited for before its slot is reused. A write is gathered, zero-padded to
-  a page, written, and checked. The window rolls on across the runs of one
-  request.
-- **Completion.** The request's `flush` puts a marker on the queue. When
-  the pipeline reaches it, every chunk of the request is retired, and it
-  reports `OK`. The handler's completion then records the event and commits
-  on the cache context's stream, so both come after the slot work. The reply
-  is a `Deferred`: the handler's thread is free meanwhile; the client's
-  affinity key is still held, so one engine's requests do not overlap.
-- **Failure.** A short transfer drains every slot stream, drops the rest of
-  the request and reports `FAILED`: read locks are released, a store is
-  aborted, the reply is False. If a slot stream cannot be drained, the
+  a page, written, and checked. The window rolls on across runs and
+  requests: the next request's chunks take slots as they free up.
+- **Completion.** The request's `flush` puts a marker on the queue. Once
+  the request's own chunks are retired the pipeline reports `OK`, while a
+  later request's chunks may already be in the slots. The handler's
+  completion then records the event and commits on the cache context's
+  stream, so both come after the request's slot work. The reply is a
+  `Deferred`, and the handler's thread is free meanwhile.
+- **Requests overlap.** The context answers `requests_may_overlap()` with
+  True, so the handler calls `allow_overlap()` on its `Deferred` and the
+  client's next request starts before the reply. That is safe because the
+  pipeline thread alone touches the slots and slot streams, each queued run
+  has its own block ids, and the handler stages nothing else for this
+  engine. Measured in cuFile compat mode (Llama-3.1-8B, 16 clients,
+  `io_concurrency` 4): 19.7 to 20.0 req/s and 700 to 710 ms TTFT p50,
+  against 14.7 to 15.6 req/s and 935 to 1000 ms with the reply awaited.
+- **Failure.** A short transfer drains every slot stream and reports
+  `FAILED` for every request with a chunk in the slots, since the drain
+  loses their reads too; the rest of those requests is dropped. Read locks
+  are released, a store is aborted, the reply is False. If a slot stream cannot be drained, the
   context reports `UNCONFIRMED` and never uses or frees its slots again:
   `retrieve` keeps the read locks, `store` keeps the write reservations, and
   the reply is an `UnconfirmedDMAError`, so the engine gets no completion

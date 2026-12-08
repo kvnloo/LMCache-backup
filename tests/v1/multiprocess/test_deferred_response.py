@@ -93,6 +93,19 @@ def test_the_reply_waits_for_the_deferred_and_the_worker_does_not(served) -> Non
     assert second.result(5) is True
 
 
+def test_a_deferred_that_allows_overlap_lets_the_same_client_go_on(served) -> None:
+    """The client's next request is answered first; the pending one is
+    answered when its Deferred completes, on whichever thread does it."""
+    module, client, _other, _server = served
+    module.pending.allow_overlap()
+    first = client.ping(1)
+    assert module.entered.wait(5)
+    assert client.ping(2).result(5) is True
+    assert not first.query()
+    module.pending.set_result(True)
+    assert first.result(5) is True
+
+
 @pytest.mark.parametrize(
     "error, code",
     [
@@ -142,6 +155,15 @@ def test_then_converts_the_result_when_the_deferred_completes() -> None:
     deferred.set_result(21)
     assert doubled.result() == 42
     assert Deferred.completed(1).then(str).result() == "1"
+
+
+def test_then_keeps_whether_the_next_request_may_overlap() -> None:
+    held: Deferred[int] = Deferred()
+    assert not held.overlap_allowed
+    assert not held.then(str).overlap_allowed
+    free: Deferred[int] = Deferred()
+    free.allow_overlap()
+    assert free.then(str).overlap_allowed
 
 
 def test_then_passes_on_an_error_of_the_deferred_or_of_the_conversion() -> None:

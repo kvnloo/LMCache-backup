@@ -162,8 +162,16 @@ enqueues its fingerprints that way, once the store completed. With only
 on-stream steps `finish` runs before the handler returns and the `Deferred`
 is already completed. Only a handler with client affinity may return a
 `Deferred` (registering another raises `TypeError`); while it is pending
-the pool holds the client's later handlers (see [request_transport.md](transport/request_transport.md)), so
-none of them can queue kernels or reuse the staging slots ahead of it.
+the pool holds the client's later handlers (see
+[request_transport.md](transport/request_transport.md)), so none of them
+can queue kernels or reuse the staging slots ahead of it.
+
+The handler lifts that with `Deferred.allow_overlap()` when every context
+of the request answers `requests_may_overlap()` with True (default False;
+the NVMe pipeline says True). The client's next handler then runs while the
+reply is pending: it shares the cache context's stream and block id buffer
+with nothing in flight, because such a context keeps its own slots, streams
+and block ids. Replies may then arrive out of request order.
 
 A late report, as the NIC engine of part 4 will make it:
 
@@ -331,8 +339,9 @@ flowchart TD
 - **One thread per context.** The handlers' client affinity makes one thread
   drive a context's stream and staging slots; the engines rely on it. A
   request that returned a pending `Deferred` keeps that: the client's later
-  handlers wait for it. The NVMe slot streams and slots are driven by that
-  context's pipeline thread alone.
+  handlers wait for it, unless the `Deferred` allows overlap. The NVMe slot
+  streams and slots are driven by that context's pipeline thread alone, so
+  its requests overlap.
 
 ### NIC DMA
 
@@ -514,5 +523,5 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   whole, with the skipped prefix in a direct or a staged run and host runs on
   the direct copy or the native plan.
 - `tests/v1/multiprocess/test_nvme_dma_context.py`: the NVMe context's
-  overlap and its pipeline: queued runs, the flush outcomes, close (CPU
-  only, fakes).
+  overlap and its pipeline: queued runs, the flush outcomes, requests
+  sharing the slots, close (CPU only, fakes).

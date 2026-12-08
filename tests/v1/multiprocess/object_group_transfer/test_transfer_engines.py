@@ -307,6 +307,18 @@ def test_a_request_ends_with_the_worst_outcome(nic_engine, cache_context):
     assert done == [DMAOutcome.UNCONFIRMED]
 
 
+def test_requests_overlap_only_if_every_context_of_the_request_allows_it(
+    monkeypatch, nic_engine, cache_context
+):
+    """A context keeps one client's requests one after another by default."""
+    context = get_dma_context(cache_context, NIC)
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
+        assert not dma_contexts.requests_may_overlap()
+        monkeypatch.setattr(type(context), "requests_may_overlap", lambda self: True)
+        assert dma_contexts.requests_may_overlap()
+
+
 def test_a_bulky_transfer_notes_its_context_for_the_flush(
     monkeypatch, nic_engine, cache_context
 ):

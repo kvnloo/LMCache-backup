@@ -142,6 +142,7 @@ class _Chunk:
     step: StepTransfer
     slot: int
     slab: GDSContext
+    request: int
 
 
 _STOP = object()
@@ -153,7 +154,8 @@ class _SlotPipeline:
 
     Chunks go to the slots round robin. A read is checked, then scattered
     and waited for, before its slot is reused; a write is checked. The
-    window rolls on across the jobs of a request.
+    window rolls on across jobs and requests: a request ends when its own
+    chunks are out of the slots, while the next one's already use them.
     """
 
     def __init__(
@@ -181,7 +183,11 @@ class _SlotPipeline:
         # Pipeline thread only, from here on.
         self._pending: deque[_Chunk] = deque()
         self._next_slot = 0
-        self._outcome = DMAOutcome.OK
+        # Requests are numbered in flush order; _request is the one whose
+        # jobs are arriving.
+        self._request = 0
+        self._not_ok: dict[int, DMAOutcome] = {}
+        self._flushes: deque[tuple[int, Callable[[DMAOutcome], None]]] = deque()
         self._thread = threading.Thread(
             target=self._run, name="nvme-dma-pipeline", daemon=True
         )
@@ -193,7 +199,7 @@ class _SlotPipeline:
 
     def flush(self, on_done: Callable[[DMAOutcome], None]) -> None:
         """End the request: on_done is called on the pipeline thread once
-        nothing of it is in flight.
+        nothing of it is in flight. Later requests may be by then.
 
         Args:
             on_done: Gets the worst outcome of the jobs since the last flush.
@@ -211,15 +217,11 @@ class _SlotPipeline:
                 item = self._next_item()
                 if item is _STOP:
                     self._attempt(self._settle)
+                    self._answer_flushed()
                     return
                 if isinstance(item, _Flush):
-                    self._attempt(self._settle)
-                    outcome = self._outcome
-                    self._reset_outcome()
-                    try:
-                        item.on_done(outcome)
-                    except Exception:
-                        logger.exception("An NVMe flush callback failed")
+                    self._flushes.append((self._request, item.on_done))
+                    self._request += 1
                 else:
                     job = cast(_Job, item)
                     try:
@@ -227,9 +229,10 @@ class _SlotPipeline:
                     except BaseException as error:
                         # Keep the thread: later requests still need it.
                         logger.exception("The NVMe pipeline failed on a job")
-                        self._outcome = max(self._outcome, DMAOutcome.FAILED)
+                        self._fail(self._request)
                         if job.result is not None and not job.result.done():
                             job.result.set_exception(error)
+                self._answer_flushed()
 
     def _next_item(self) -> object:
         """The next queued item; retires chunks while the queue is empty."""
@@ -238,9 +241,10 @@ class _SlotPipeline:
                 return self._queue.get(block=not self._pending)
             except queue.Empty:
                 self._attempt(self._retire_oldest)
+                self._answer_flushed()
 
     def _run_job(self, job: _Job) -> None:
-        if self._outcome is not DMAOutcome.OK:
+        if self._outcome_of(self._request) is not DMAOutcome.OK:
             # The request already failed: its later jobs are dropped.
             if job.result is not None:
                 job.result.set_exception(
@@ -252,30 +256,49 @@ class _SlotPipeline:
         else:
             slab = job.slab
             error = self._attempt(lambda: self._queue_chunks(job.steps, slab))
+        if error is None and job.result is not None:
+            error = self._attempt(self._settle)
+        if error is not None:
+            self._fail(self._request)
         if job.result is None:
             return
         if error is None:
-            error = self._attempt(self._settle)
-        if error is None:
             job.result.set_result(None)
             return
-        if self._outcome is DMAOutcome.UNCONFIRMED:
+        if self._abandoned.is_set():
             unconfirmed = UnconfirmedDMAError(
                 "An NVMe slot stream could not be drained"
             )
             unconfirmed.__cause__ = error
             error = unconfirmed
         # A caller that waits is a request of its own.
-        self._reset_outcome()
+        self._not_ok.pop(self._request, None)
         job.result.set_exception(error)
 
-    def _reset_outcome(self) -> None:
-        self._outcome = (
-            DMAOutcome.UNCONFIRMED if self._abandoned.is_set() else DMAOutcome.OK
-        )
+    def _outcome_of(self, request: int) -> DMAOutcome:
+        if self._abandoned.is_set():
+            return DMAOutcome.UNCONFIRMED
+        return self._not_ok.get(request, DMAOutcome.OK)
+
+    def _fail(self, request: int) -> None:
+        self._not_ok[request] = max(self._outcome_of(request), DMAOutcome.FAILED)
+
+    def _answer_flushed(self) -> None:
+        """Answer each flushed request that has no chunk in the slots."""
+        while self._flushes and not (
+            self._pending and self._pending[0].request <= self._flushes[0][0]
+        ):
+            request, on_done = self._flushes.popleft()
+            outcome = self._outcome_of(request)
+            self._not_ok.pop(request, None)
+            try:
+                on_done(outcome)
+            except Exception:
+                logger.exception("An NVMe flush callback failed")
 
     def _attempt(self, action: Callable[[], None]) -> BaseException | None:
-        """Run action; on an error drain the window and note the outcome.
+        """Run action; on an error drain the window and fail every request
+        with a chunk in it: their reads are lost with the drain.
 
         Returns:
             The error, or None.
@@ -284,12 +307,11 @@ class _SlotPipeline:
             action()
         except BaseException as error:
             logger.exception("An NVMe transfer failed")
-            if self._drain():
-                self._outcome = max(self._outcome, DMAOutcome.FAILED)
-            else:
+            if not self._drain():
                 self._abandoned.set()
-                self._outcome = DMAOutcome.UNCONFIRMED
                 logger.error("An NVMe slot stream could not be drained")
+            for request in {chunk.request for chunk in self._pending}:
+                self._fail(request)
             self._pending.clear()
             return error
         return None
@@ -302,6 +324,7 @@ class _SlotPipeline:
         for step in steps:
             if len(self._pending) == len(self._streams):
                 self._retire_oldest()
+                self._answer_flushed()
             slot = self._next_slot
             self._next_slot = (slot + 1) % len(self._streams)
             stream = self._streams[slot]
@@ -311,7 +334,7 @@ class _SlotPipeline:
                 stream.wait_stream(main)
                 waited.add(slot)
             is_h2d = step.direction == lmcache_native.TransferDirection.H2D
-            self._pending.append(_Chunk(step, slot, slab))
+            self._pending.append(_Chunk(step, slot, slab, self._request))
             view = _OneSlot(self._slots, slot)
             (region,) = step.staging_regions(view)
             with torch_dev.stream(stream):
@@ -473,6 +496,14 @@ class NvmeDmaContext(DMAContext):
             super().run_step(step)
         else:
             self._submit(self._pipeline, [step], None)
+
+    def requests_may_overlap(self) -> bool:
+        """The pipeline keeps the requests' chunks apart.
+
+        Returns:
+            True with slot streams.
+        """
+        return self._pipeline is not None
 
     def flush(self, on_done: Callable[[DMAOutcome], None]) -> None:
         """Report how the request's transfers ended.
