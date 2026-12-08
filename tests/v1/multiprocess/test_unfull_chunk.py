@@ -66,6 +66,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaContex
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
@@ -1012,16 +1013,34 @@ def test_registry_falls_back_to_full_layouts_for_unfull_chunks() -> None:
     assert registry.find_group_unfull_chunk_layout_descs("other", 1) is None
 
 
-def _l1_only_storage_config() -> StorageManagerConfig:
-    return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
-            memory_config=L1MemoryManagerConfig(
-                size_in_bytes=16 * 1024 * 1024,
-                use_lazy=False,
-            ),
+def _l1_only_storage_config(num_l1s: int = 1) -> StorageManagerConfig:
+    l1_config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=16 * 1024 * 1024,
+            use_lazy=False,
         ),
+    )
+    if num_l1s == 1:
+        return StorageManagerConfig(
+            l1_manager_config=l1_config,
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+            l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        )
+    # Round robin spreads one request's keys over every L1.
+    l1_configs = [
+        replace(
+            l1_config,
+            tag=f"l1-{index}",
+            memory_config=replace(l1_config.memory_config, shm_name=""),
+        )
+        for index in range(num_l1s)
+    ]
+    return StorageManagerConfig(
+        l1_manager_config=l1_configs[0],
         eviction_config=EvictionConfig(eviction_policy="LRU"),
         l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        l1_manager_configs=l1_configs,
+        write_policy=ROUND_ROBIN_WRITE_POLICY,
     )
 
 
@@ -1034,13 +1053,26 @@ def storage_manager():
 
 @pytest.fixture
 def lookup_module(storage_manager):
+    module, hasher = _make_lookup_module(storage_manager)
+    return module, storage_manager, hasher
+
+
+def _make_lookup_module(
+    storage_manager: StorageManager,
+) -> tuple[LookupModule, TokenHasher]:
     hasher = TokenHasher(chunk_size=CHUNK_SIZE)
     ctx = mock.Mock()
     ctx.default_chunk_size = CHUNK_SIZE
     ctx.storage_manager = storage_manager
     ctx.default_token_hasher = hasher
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
-    ctx.get_read_owners.return_value = None
+    # As MPCacheServerContext.get_read_owners: the lookup's owners, or None
+    # with a single L1.
+    ctx.get_read_owners.side_effect = lambda request_id: (
+        ctx.session_manager.get(request_id).get_prefetch_owners()
+        if storage_manager.is_multi_l1
+        else None
+    )
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.find.return_value = LAYOUT
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
@@ -1055,7 +1087,7 @@ def lookup_module(storage_manager):
     ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs.return_value = {
         0: LAYOUT
     }
-    return LookupModule(ctx), storage_manager, hasher
+    return LookupModule(ctx), hasher
 
 
 def test_reregister_with_smaller_chunk_does_not_hit_an_old_unfull_chunk() -> None:
@@ -1277,8 +1309,8 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     _write(storage_manager, _unfull_keys(hasher, tokens, hit), is_temporary=True)
     assert _lookup(module, tokens, len(tokens), "r1", grid=4) == hit
 
-    # A free ending past the hit releases the full chunks only.
-    module.free_lookup_locks(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
+    # A free ending at a chunk boundary releases the full chunks only.
+    module.free_lookup_locks(_key(tokens, 0, 2 * CHUNK_SIZE, "r1"), tp_size=1)
     assert _lookup(module, tokens, len(tokens), "r2", grid=4) == hit
 
     # Ending at the hit releases the unfull chunk; with both lookups' locks
@@ -1286,6 +1318,64 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     module.free_lookup_locks(_key(tokens, 2 * CHUNK_SIZE, hit, "r1"), tp_size=1)
     module.free_lookup_locks(_key(tokens, 0, hit, "r2"), tp_size=1)
     assert _lookup(module, tokens, len(tokens), "r3", grid=4) == 2 * CHUNK_SIZE
+
+
+@pytest.mark.parametrize("num_l1s", [1, 2], ids=["one_l1", "two_l1s"])
+@pytest.mark.parametrize(
+    "relocks_the_tail", [True, False], ids=["relocked", "not_relocked"]
+)
+def test_free_releases_an_abandoned_lookups_unfull_chunk(
+    num_l1s: int, relocks_the_tail: bool
+) -> None:
+    """The connector abandons a lookup whose start the engine no longer
+    covers and looks the request up again from token 0. The next free names
+    the abandoned lookup's range as an extra range ending at its hit; the free
+    releases that range's tail whether or not the re-lookup locked it again,
+    on the L1 that holds it."""
+    storage_manager = StorageManager(_l1_only_storage_config(num_l1s))
+    try:
+        module, hasher = _make_lookup_module(storage_manager)
+        tokens = list(range(3 * CHUNK_SIZE + 5))
+        chunks = _chunk_keys(hasher, tokens, 3)
+        # Without chunk 0 in LMCache the re-lookup misses from its first chunk.
+        _write(storage_manager, chunks if relocks_the_tail else chunks[1:], False)
+        _write(storage_manager, _unfull_keys(hasher, tokens, len(tokens)), True)
+
+        covered = CHUNK_SIZE
+        abandoned_hit = _lookup(module, tokens, len(tokens), "r1", start=covered)
+        assert abandoned_hit == len(tokens)
+        hit = _lookup(module, tokens, len(tokens), "r1")
+        assert hit == (len(tokens) if relocks_the_tail else 0)
+
+        module.free_lookup_locks(
+            _key(tokens, 0, hit, "r1"),
+            tp_size=1,
+            extra_ranges=((covered, abandoned_hit),),
+        )
+        # Read once: with every lock gone the tail is deleted.
+        assert _lookup(module, tokens, len(tokens), "r2", start=covered) == (
+            3 * CHUNK_SIZE
+        )
+    finally:
+        storage_manager.close()
+
+
+def test_free_releases_the_unfull_chunk_of_a_full_hit_held_back(lookup_module):
+    """A full-prompt hit the connector reports only up to its full chunks
+    frees the rest, the tail alone, as an extra range."""
+    module, storage_manager, hasher = lookup_module
+    tokens = list(range(3 * CHUNK_SIZE + 5))
+    _write(storage_manager, _chunk_keys(hasher, tokens, 3), is_temporary=False)
+    _write(storage_manager, _unfull_keys(hasher, tokens, len(tokens)), True)
+    assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
+
+    full_chunks = 3 * CHUNK_SIZE
+    module.free_lookup_locks(
+        _key(tokens, 0, full_chunks, "r1"),
+        tp_size=1,
+        extra_ranges=((full_chunks, len(tokens)),),
+    )
+    assert _lookup(module, tokens, len(tokens), "r2") == full_chunks
 
 
 @pytest.mark.parametrize("store_tail", [True, False], ids=["tail_hit", "tail_miss"])
@@ -1512,8 +1602,9 @@ def _lookup(
     end: int,
     request_id: str,
     grid: int = 0,
+    start: int = 0,
 ) -> int:
-    module.lookup(_key(tokens, 0, end, request_id, grid), tp_size=1)
+    module.lookup(_key(tokens, start, end, request_id, grid), tp_size=1)
     hits = module.wait_prefetch_status(request_id, timeout=5.0)
     assert hits is not None
     return hits
