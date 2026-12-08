@@ -49,10 +49,14 @@ class _FakeTorchDev:
             )
 
 
-def _module(monkeypatch) -> LMCacheDrivenTransferModule:
+def _module(
+    monkeypatch, liveness_targets: tuple[MagicMock, ...] = ()
+) -> LMCacheDrivenTransferModule:
     """Construct the module through the real __init__ with stubbed deps."""
     monkeypatch.setattr(gpu_mod, "DeviceHostFuncDispatcher", MagicMock())
-    return LMCacheDrivenTransferModule(MagicMock(name="ctx"))
+    return LMCacheDrivenTransferModule(
+        MagicMock(name="ctx"), liveness_targets=liveness_targets
+    )
 
 
 def _register(
@@ -121,12 +125,11 @@ def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:
 def test_unregister_worker_set_reclaims_only_matching_contexts(monkeypatch) -> None:
     dev = _FakeTorchDev()
     monkeypatch.setattr(gpu_mod, "torch_dev", dev)
-    module = _module(monkeypatch)
+    mirror = MagicMock()
+    module = _module(monkeypatch, liveness_targets=(mirror,))
     first = _register(module, monkeypatch, 1, worker_set_id="p1")
     second = _register(module, monkeypatch, 2, worker_set_id="p1")
     other = _register(module, monkeypatch, 3, worker_set_id="")
-    mirror = MagicMock()
-    module._liveness_targets = (mirror,)
 
     with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
         _register(module, monkeypatch, 1, worker_set_id="p2")

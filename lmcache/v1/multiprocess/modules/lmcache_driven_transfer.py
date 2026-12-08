@@ -245,10 +245,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             fds), or ``""`` to disable the channel. Unsupported platforms
             skip it at INFO level; socket failures on supported platforms
             log ERROR. Registrations without fd handles do not need it.
+        liveness_targets: Targets whose state mirrors this module's instances,
+            dropped when a worker set is unregistered. Kept by reference, not
+            copied: :meth:`create` passes the build context's collection,
+            which grows as later modules are built.
     """
 
     module_name = "lmcache_driven_transfer"
-    _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -259,13 +262,19 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         module = cls(
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
+            liveness_targets=build_ctx.liveness_targets,
         )
-        module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
-    def __init__(self, ctx: MPCacheServerContext, fd_socket_path: str = "") -> None:
+    def __init__(
+        self,
+        ctx: MPCacheServerContext,
+        fd_socket_path: str = "",
+        liveness_targets: Iterable[InstanceLivenessTarget] = (),
+    ) -> None:
         self._ctx = ctx
+        self._liveness_targets = liveness_targets
         self._cache_contexts: dict[int, ContextEntry] = {}
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
         # off the MQ main loop, so register/unregister/store/retrieve and
