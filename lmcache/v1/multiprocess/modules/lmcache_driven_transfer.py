@@ -43,6 +43,7 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
     drop_mirrored_instance_state,
 )
+from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
     submit_callback_to_stream,
@@ -433,6 +434,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "lmcache_driven_transfer"
+    # Build after the P2P controller so its cache contexts, whose GDR staging
+    # is registered with the transfer channel, close before the channel.
+    module_dependencies = (P2PController,)
     _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod

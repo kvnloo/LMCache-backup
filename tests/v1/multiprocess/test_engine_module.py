@@ -13,6 +13,7 @@ from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
     EngineModule,
     ModuleBuildContext,
+    discover_modules,
     order_modules,
 )
 
@@ -83,3 +84,17 @@ def test_dependency_graph_rejects_invalid_modules(
         monkeypatch.setattr(_Dependency, "module_dependencies", (_Dependent,))
     with pytest.raises(ValueError, match=message):
         order_modules([_Dependency, _Dependent])
+
+
+def test_the_transfer_channel_outlives_the_staging_registered_on_it() -> None:
+    """Modules close in reverse build order: the transfer module, whose
+    GDR staging is registered with the transfer channel, closes before the
+    P2P controller deletes the channel."""
+    # First Party
+    from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+        LMCacheDrivenTransferModule,
+    )
+    from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
+
+    order = order_modules(discover_modules())
+    assert order.index(P2PController) < order.index(LMCacheDrivenTransferModule)
