@@ -333,7 +333,7 @@ def transfer_unfull_chunk(
         whole object when it was staged.
 
     Raises:
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
 
     Notes:
         The engine ``memory_obj`` selects may move it by a path of its own
