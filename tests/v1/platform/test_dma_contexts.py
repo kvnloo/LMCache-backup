@@ -11,6 +11,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.platform.base.dma_resources import SlotStaging
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
@@ -66,6 +67,35 @@ def test_dma_staging_slots_start_on_the_alignment(context):
     ]
     assert offsets == [0, -(-slot_bytes // alignment) * alignment]
     assert staging.get_temp_object_group_buffer(1, 0).numel() == slot_bytes
+
+
+def test_every_object_group_starts_on_the_alignment():
+    # NIXL reads whole aligned pages, one read per object group.
+    views = [
+        (torch.Size([3, 5]), torch.float16),
+        (torch.Size([7]), torch.float32),
+        (torch.Size([2, 3]), torch.float16),
+    ]
+    alignment = 64
+    staging = SlotStaging(
+        views, [[0], [1, 2]], torch.device("cpu"), slots=2, alignment=alignment
+    )
+    start = staging.buffer.data_ptr()
+    end = start + staging.buffer.numel()
+    # A driver registers the whole buffer, so both ends are aligned.
+    assert start % alignment == 0 and end % alignment == 0
+    regions = []
+    for slot in range(2):
+        for group, size in ((0, 30), (1, 40)):
+            region = staging.get_temp_object_group_buffer(slot, group)
+            assert (region.data_ptr() - start) % alignment == 0
+            assert region.numel() == size
+            # A read rounded up to whole pages stays inside the buffer.
+            assert region.data_ptr() + -(-size // alignment) * alignment <= end
+            regions.append((region.data_ptr(), region.data_ptr() + size))
+    regions.sort()
+    pairs = zip(regions, regions[1:], strict=False)
+    assert all(a_end <= b_start for (_, a_end), (b_start, _) in pairs)
 
 
 def test_a_dma_stream_is_not_the_contexts_stream(context):
