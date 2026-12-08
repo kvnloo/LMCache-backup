@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
 
 # First Party
+from lmcache.lmcache_native import TTLLock
 from lmcache.v1.distributed.api import (
     L1BackendType,
     MemoryLayoutDesc,
@@ -109,6 +110,27 @@ class L1ManagerListener(EventListener):
             keys (list[ObjectKey]): The keys that have been successfully written
         """
         pass
+
+    def on_l1_keys_write_held(self, keys: list[ObjectKey], holds: list[TTLLock]):
+        """
+        Notify a write-back listener that keys have been written, with the
+        hold each of them carries.
+
+        Called instead of :meth:`on_l1_keys_write_finished`, in the same
+        critical section, for a listener registered with
+        ``register_write_back_listener``. ``holds[i]`` is the hold taken for
+        ``keys[i]`` by this write. Hand it back to
+        ``release_write_back_holds`` once the key has been taken: it belongs
+        to this write and this listener alone, so a key that is deleted and
+        written again carries a new hold that releasing the old one does not
+        touch. The default ignores the holds, which then expire with the read
+        TTL.
+
+        Args:
+            keys (list[ObjectKey]): The keys that have been successfully written
+            holds (list[TTLLock]): The hold of each key, in the same order
+        """
+        self.on_l1_keys_write_finished(keys)
 
     @abstractmethod
     def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]):
@@ -284,6 +306,15 @@ class L1ManagerInterface(Protocol):
         """Remove a listener before its resources are closed."""
         ...
 
+    def register_write_back_listener(self, listener: L1ManagerListener) -> None:
+        """Register a listener whose written keys stay unevictable until it
+        releases the holds it receives in ``on_l1_keys_write_held``."""
+        ...
+
+    def release_write_back_holds(self, holds: list[TTLLock]) -> None:
+        """Release one level of each hold (expired holds are skipped)."""
+        ...
+
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
@@ -332,9 +363,13 @@ class L1ManagerInterface(Protocol):
         ...
 
     def delete(
-        self, keys: list[ObjectKey], force: bool = False
+        self,
+        keys: list[ObjectKey],
+        force: bool = False,
+        *,
+        evicting: bool = False,
     ) -> dict[ObjectKey, L1Error]:
-        """Delete resident objects."""
+        """Delete resident objects; ``evicting`` also keeps write-back-held ones."""
         ...
 
     def touch_keys(self, keys: list[ObjectKey]) -> None:

@@ -191,11 +191,11 @@ class L1EvictionController(EvictionController):
 
     def execute_eviction_action(self, action: EvictionAction):
         if action.destination == EvictionDestination.DISCARD:
-            self._l1_manager.delete(action.keys)
+            self._l1_manager.delete(action.keys, evicting=True)
         else:
             logger.error("Unsupported eviction destination: %s", action.destination)
             logger.error("Treating it as DISCARD.")
-            self._l1_manager.delete(action.keys)
+            self._l1_manager.delete(action.keys, evicting=True)
 
 
 class L2AdapterEvictionState:
