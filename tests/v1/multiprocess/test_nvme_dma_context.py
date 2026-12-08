@@ -601,7 +601,21 @@ def test_the_runs_of_one_request_share_the_slots(setup):
 
 
 def _queue_two_requests(setup: Setup, context, objects) -> tuple[Flushed, Flushed]:
-    """Two chunks each: the first request on slot streams 101 and 102."""
+    """Two chunks each: the first request on slot streams 101 and 102.
+
+    Both are queued while the pipeline thread is kept busy, so it finds the
+    second request queued when it gets to the first one's chunks."""
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    busy, go_on = threading.Event(), threading.Event()
+
+    def keep_busy(outcome: DMAOutcome) -> None:
+        busy.set()
+        assert go_on.wait(WAIT_S)
+
+    with retrieve_dma_contexts() as contexts:
+        contexts.get(TransferEngine.NVME_DMA, lambda: nvme)
+        contexts.flush(DMAOutcome.OK, keep_busy)
+    assert busy.wait(WAIT_S)
     first, second = Flushed(), Flushed()
     with retrieve_dma_contexts() as contexts:
         _transfer(context, objects[:2], H2D)
@@ -609,6 +623,7 @@ def _queue_two_requests(setup: Setup, context, objects) -> tuple[Flushed, Flushe
     with retrieve_dma_contexts() as contexts:
         _transfer(context, [None] * 2 + objects[2:], H2D, skip=2 * CHUNK)
         contexts.flush(DMAOutcome.OK, second)
+    go_on.set()
     return first, second
 
 
