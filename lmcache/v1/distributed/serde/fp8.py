@@ -18,11 +18,11 @@ from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.hybrid_utils import (
-    deserialize_raw_passthrough,
+    deserialize_recurrent_state,
+    estimate_recurrent_state_size,
     is_recurrent_state_layout,
     memory_obj_is_recurrent_state,
-    raw_layout_nbytes,
-    serialize_raw_passthrough,
+    serialize_recurrent_state,
 )
 from lmcache.v1.memory_management import MemoryObj
 
@@ -34,15 +34,24 @@ class Fp8QuantizationSerializer(Serializer):
         fp8_dtype: torch fp8 dtype to use. Defaults to float8_e4m3fn
             (4-bit exponent, 3-bit mantissa, finite-only — good range
             for inference activations).
+        mamba_int8: If True, compress multi-tensor ``[conv, ssm_fp32]``
+            recurrent states using CPU per-row-128 symmetric INT8 on the FP32
+            SSM tensor while preserving conv state verbatim. Defaults to False
+            (lossless verbatim passthrough).
     """
 
-    def __init__(self, fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+    def __init__(
+        self,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        mamba_int8: bool = False,
+    ):
         self._fp8_dtype = fp8_dtype
+        self._mamba_int8 = mamba_int8
 
     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
         """Cast src tensor to fp8 and copy bytes into dst buffer (key unused)."""
         if memory_obj_is_recurrent_state(src):
-            return serialize_raw_passthrough(src, dst)
+            return serialize_recurrent_state(src, dst, mamba_int8=self._mamba_int8)
 
         src_tensor = src.tensor
         dst_tensor = dst.tensor
@@ -67,8 +76,8 @@ class Fp8QuantizationSerializer(Serializer):
         """Return buffer size for fp8 output: exactly 1 byte per element.
 
         Recurrent-state objects (e.g., Mamba/GDN conv + FP32 SSM) pass through
-        verbatim at their uncompressed byte size so unscaled FP8 never
-        corrupts recurrent states.
+        verbatim by default, or use per-row-128 INT8 SSM sizing when
+        ``mamba_int8=True``.
 
         fp8 has a fixed 1:1 element-to-byte mapping, so the size is
         deterministic — no margin is needed. Inflating the estimate
@@ -77,7 +86,9 @@ class Fp8QuantizationSerializer(Serializer):
         is meant to provide.
         """
         if is_recurrent_state_layout(layout_desc.shapes, layout_desc.dtypes):
-            return raw_layout_nbytes(layout_desc)
+            return estimate_recurrent_state_size(
+                layout_desc, mamba_int8=self._mamba_int8
+            )
         total_elements = 0
         for shape in layout_desc.shapes:
             n = 1
@@ -90,13 +101,18 @@ class Fp8QuantizationSerializer(Serializer):
 class Fp8QuantizationDeserializer(Deserializer):
     """Dequantize fp8 bytes back into the dst's original dtype."""
 
-    def __init__(self, fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+    def __init__(
+        self,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        mamba_int8: bool = False,
+    ):
         self._fp8_dtype = fp8_dtype
+        self._mamba_int8 = mamba_int8
 
     def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
         """Read fp8 bytes from src, cast to dst's dtype, copy into dst (key unused)."""
         if memory_obj_is_recurrent_state(dst):
-            deserialize_raw_passthrough(src, dst)
+            deserialize_recurrent_state(src, dst, mamba_int8=self._mamba_int8)
             return
 
         src_tensor = src.tensor
@@ -123,9 +139,10 @@ def _create_fp8_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         raise ValueError(f"Unknown torch dtype: {dtype_name!r}")
 
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
+    mamba_int8 = bool(kwargs.get("mamba_int8", False))
     return AsyncSerdeProcessor(
-        Fp8QuantizationSerializer(fp8_dtype),
-        Fp8QuantizationDeserializer(fp8_dtype),
+        Fp8QuantizationSerializer(fp8_dtype, mamba_int8=mamba_int8),
+        Fp8QuantizationDeserializer(fp8_dtype, mamba_int8=mamba_int8),
         max_workers=max_workers,
     )
 

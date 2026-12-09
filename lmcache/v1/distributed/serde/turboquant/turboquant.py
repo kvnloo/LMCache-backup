@@ -31,11 +31,11 @@ from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.hybrid_utils import (
-    deserialize_raw_passthrough,
+    deserialize_recurrent_state,
+    estimate_recurrent_state_size,
     is_recurrent_state_layout,
     memory_obj_is_recurrent_state,
-    raw_layout_nbytes,
-    serialize_raw_passthrough,
+    serialize_recurrent_state,
 )
 from lmcache.v1.memory_management import MemoryObj
 
@@ -87,6 +87,7 @@ class TurboQuantSerdeConfig:
     skip_first_layers: int = 2
     skip_last_layers: int = 2
     cuda_device: str = ""
+    mamba_int8: bool = False
 
     def __post_init__(self) -> None:
         if self.skip_first_layers < 0 or self.skip_last_layers < 0:
@@ -576,7 +577,7 @@ class TurboQuantSerializer(Serializer):
                 memory for TurboQuant staging.
         """
         if memory_obj_is_recurrent_state(src):
-            return serialize_raw_passthrough(src, dst)
+            return serialize_recurrent_state(src, dst, mamba_int8=self._cfg.mamba_int8)
 
         src_tensor = src.tensor
         dst_tensor = dst.tensor
@@ -696,7 +697,9 @@ class TurboQuantSerializer(Serializer):
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         if is_recurrent_state_layout(layout_desc.shapes, layout_desc.dtypes):
-            return raw_layout_nbytes(layout_desc)
+            return estimate_recurrent_state_size(
+                layout_desc, mamba_int8=self._cfg.mamba_int8
+            )
         total = 0
         for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=False):
             total += _serialized_nbytes_for_shape(shape, dtype, self._cfg)
@@ -729,7 +732,7 @@ class TurboQuantDeserializer(Deserializer):
                 memory for TurboQuant staging.
         """
         if memory_obj_is_recurrent_state(dst):
-            deserialize_raw_passthrough(src, dst)
+            deserialize_recurrent_state(src, dst, mamba_int8=self._cfg.mamba_int8)
             return
 
         src_tensor = src.tensor
@@ -919,6 +922,7 @@ def _create_turboquant_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         kwargs.get("skip_last_layers", 2)  # type: ignore[call-overload]
     )
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
+    mamba_int8 = bool(kwargs.get("mamba_int8", False))
 
     cfg = TurboQuantSerdeConfig(
         preset=preset,
@@ -926,6 +930,7 @@ def _create_turboquant_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         block_size=block_size,
         skip_first_layers=skip_first_layers,
         skip_last_layers=skip_last_layers,
+        mamba_int8=mamba_int8,
     )
 
     return AsyncSerdeProcessor(
