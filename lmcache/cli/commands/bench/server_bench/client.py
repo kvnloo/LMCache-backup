@@ -40,7 +40,6 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
     _wait_for_result,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     create_transfer_context,
@@ -52,10 +51,10 @@ from lmcache.v1.common.kv_layer_groups import (
     parse_kvcache_shape_spec,
 )
 from lmcache.v1.common.utils import LayoutHints
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
     from lmcache.v1.client.worker_transfer import IPCEvent, TransferContext
 
 
@@ -815,7 +814,7 @@ class ServerBenchClient:
             "Connecting to LMCache MP Server at %s (mode=%s) ..."
             % (config.rpc_url, config.mode)
         )
-        self._req_client = RequestClientFactory.create(config.rpc_url)
+        self._req_client = GrpcMultiprocessClient(config.rpc_url)
 
         self._chunk_size = _get_chunk_size(self._req_client)
         self._log("Server chunk_size = %d" % self._chunk_size)
