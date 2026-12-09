@@ -1130,7 +1130,7 @@ class LookupModule(DiscoverableModule):
         )
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
             self._ctx.layout_desc_registry.get_token_hasher(
-                key.model_name, key.world_size
+                key.model_name, key.world_size, cache_format
             ),
             key,
             hit_chunks,
