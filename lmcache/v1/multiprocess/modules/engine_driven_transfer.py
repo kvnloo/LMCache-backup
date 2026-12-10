@@ -661,7 +661,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            entry.model_name, entry.world_size
+            entry.model_name, entry.world_size, entry.cache_format
         )
         group_keys = self._group_keys_for(entry, key)
         if skipped_chunks:
@@ -736,7 +736,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            entry.model_name, entry.world_size
+            entry.model_name, entry.world_size, entry.cache_format
         )
         last_page = chunk_count == 0
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
@@ -832,7 +832,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            entry.model_name, entry.world_size
+            entry.model_name, entry.world_size, entry.cache_format
         )
         chunk_size = entry.chunk_size
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
@@ -983,7 +983,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            entry.model_name, entry.world_size
+            entry.model_name, entry.world_size, entry.cache_format
         )
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         st = session.extras.pop("retrieve_start_time", None)
