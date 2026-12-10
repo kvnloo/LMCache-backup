@@ -9,6 +9,7 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_KEY
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -59,7 +60,7 @@ def get_request_cache_format(key: IPCCacheServerKey) -> str:
     """Return the opaque layout identity carried by a request's matching tags.
 
     Args:
-        key: IPC key whose request configs may include ``lmcache.tag.kv_format``.
+        key: IPC key whose request configs may include ``lmcache.tag.kv_dtype``.
 
     Returns:
         The registered format token, or the legacy empty namespace.
@@ -67,7 +68,7 @@ def get_request_cache_format(key: IPCCacheServerKey) -> str:
     Raises:
         ValueError: If the request contains malformed matching tags.
     """
-    return get_request_tags(key.request_configs).get("kv_format", "")
+    return get_request_tags(key.request_configs).get(KV_DTYPE_TAG_KEY, "")
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -168,7 +169,7 @@ class LayoutDescRegistry:
     so object geometry and key derivation cannot diverge. Multiple worker
     instances can share an entry, which remains until the last matching
     registration is unregistered.
-    The registration field cache_format must match the request tag kv_format.
+    The registration field cache_format must match the request tag kv_dtype.
     """
 
     def __init__(self) -> None:
@@ -213,7 +214,7 @@ class LayoutDescRegistry:
                 Empty (the default) stores every group per rank; otherwise it
                 describes every object group of ``attn_desc``.
             cache_format: Opaque precision token from registration or the
-                request's ``kv_format`` tag. Empty selects legacy layouts.
+                request's ``kv_dtype`` tag. Empty selects legacy layouts.
 
         Raises:
             ValueError: If the chunk size, hash algorithm, or shard geometry
@@ -298,7 +299,7 @@ class LayoutDescRegistry:
             model_name: The model name.
             world_size: The world size.
             cache_format: Opaque precision token from registration or the
-                request's ``kv_format`` tag. Empty selects legacy layouts.
+                request's ``kv_dtype`` tag. Empty selects legacy layouts.
         """
         key = (model_name, world_size, cache_format)
         with self._lock:
@@ -321,7 +322,7 @@ class LayoutDescRegistry:
             model_name: The model name.
             world_size: The world size.
             cache_format: Opaque precision token from registration or the
-                request's ``kv_format`` tag. Empty selects legacy layouts.
+                request's ``kv_dtype`` tag. Empty selects legacy layouts.
 
         Returns:
             The layout descriptor if found, otherwise None.
@@ -422,7 +423,7 @@ class LayoutDescRegistry:
             model_name: The model name.
             world_size: The world size.
             cache_format: Opaque precision token from registration or the
-                request's ``kv_format`` tag. Empty selects legacy layouts.
+                request's ``kv_dtype`` tag. Empty selects legacy layouts.
 
         Returns:
             The registered unfull-chunk layouts, the per-group layouts when
@@ -443,7 +444,7 @@ class LayoutDescRegistry:
             model_name: The model name.
             world_size: The world size.
             cache_format: Opaque precision token from registration or the
-                request's ``kv_format`` tag. Empty selects legacy layouts.
+                request's ``kv_dtype`` tag. Empty selects legacy layouts.
 
         Returns:
             The :class:`AttnWindowDesc` registered for the namespace.
@@ -467,7 +468,7 @@ class LayoutDescRegistry:
             model_name: The model name.
             world_size: The world size.
             cache_format: Opaque precision token from registration or the
-                request's ``kv_format`` tag. Empty selects legacy layouts.
+                request's ``kv_dtype`` tag. Empty selects legacy layouts.
 
         Returns:
             The namespace's :class:`ShardReplicationDesc`; the default (every

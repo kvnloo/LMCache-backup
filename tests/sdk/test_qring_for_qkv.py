@@ -453,7 +453,7 @@ def test_sdk_adds_selected_layout_format_tag_when_omitted() -> None:
     assert got is not None and torch.equal(got[0], kv)
     assert seen_keys
     assert all(
-        (key.request_configs or {}).get("lmcache.tag.kv_format") == "format-a"
+        (key.request_configs or {}).get("lmcache.tag.kv_dtype") == "format-a"
         for key in seen_keys
     )
 
@@ -463,7 +463,7 @@ def test_sdk_adds_selected_layout_format_tag_when_omitted() -> None:
     )
     assert key.request_configs == {
         "lmcache.tag.tenant": "t1",
-        "lmcache.tag.kv_format": "format-a",
+        "lmcache.tag.kv_dtype": "format-a",
     }
     assert caller_configs == {"lmcache.tag.tenant": "t1"}
 
@@ -472,9 +472,9 @@ def test_sdk_adds_selected_layout_format_tag_when_omitted() -> None:
         0,
         CHUNK,
         "req",
-        request_configs={"lmcache.tag.kv_format": "format-a"},
+        request_configs={"lmcache.tag.kv_dtype": "format-a"},
     )
-    assert explicit_match.request_configs == {"lmcache.tag.kv_format": "format-a"}
+    assert explicit_match.request_configs == {"lmcache.tag.kv_dtype": "format-a"}
 
     untagged = _connect(formats=(None,))
     untagged_key = untagged._create_key(list(range(CHUNK)), 0, CHUNK, "req")
@@ -500,7 +500,7 @@ def test_sdk_rejects_request_tag_that_differs_from_connected_layout(
         ctx.store(
             _kv(CHUNK),
             range(CHUNK),
-            request_configs={"lmcache.tag.kv_format": tag_value},
+            request_configs={"lmcache.tag.kv_dtype": tag_value},
         )
 
 

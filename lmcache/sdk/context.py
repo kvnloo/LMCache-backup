@@ -26,6 +26,7 @@ from lmcache.sdk.wrapper.ring_transfer import (
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_NAME
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -913,13 +914,13 @@ class LMCacheSDKContext:
             IPCCacheServerKey: The constructed key.
         """
         configs: dict[str, object] | None = request_configs
-        if configs is not None and "lmcache.tag.kv_format" in configs:
-            if configs["lmcache.tag.kv_format"] != self._cache_format:
+        if configs is not None and KV_DTYPE_TAG_NAME in configs:
+            if configs[KV_DTYPE_TAG_NAME] != self._cache_format:
                 raise LMCacheSDKError("Request KV format does not match the SDK layout")
         elif self._cache_format:
             configs = {
                 **(request_configs or {}),
-                "lmcache.tag.kv_format": self._cache_format,
+                KV_DTYPE_TAG_NAME: self._cache_format,
             }
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,

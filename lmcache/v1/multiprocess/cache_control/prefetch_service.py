@@ -16,6 +16,7 @@ from typing import Any
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_KEY
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     MemoryLayoutDesc,
@@ -79,7 +80,7 @@ class PrefetchService:
             Unavailable: no layout registered for the model (not on this node).
         """
         _check_direction(source_tier, target_tier)
-        cache_format = (tags or {}).get("kv_format", "")
+        cache_format = (tags or {}).get(KV_DTYPE_TAG_KEY, "")
         group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
             model_name, world_size, cache_format
         )
@@ -139,7 +140,7 @@ class PrefetchService:
             chunks_to_warm = named_chunks_of_keys(keys)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
-        cache_format = (chunks_to_warm.tags or {}).get("kv_format", "")
+        cache_format = (chunks_to_warm.tags or {}).get(KV_DTYPE_TAG_KEY, "")
         group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
             chunks_to_warm.model_name, chunks_to_warm.world_size, cache_format
         )

@@ -608,7 +608,7 @@ def _sdk_key(cache_format: str = "") -> IPCCacheServerKey:
         range(12),
         end=12,
         request_id="req",
-        request_configs={"lmcache.tag.kv_format": cache_format} if cache_format else {},
+        request_configs={"lmcache.tag.kv_dtype": cache_format} if cache_format else {},
     )
 
 

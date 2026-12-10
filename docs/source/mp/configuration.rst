@@ -1111,41 +1111,22 @@ revisions sharing a precision format must keep the same cache layout.
 KV precision isolation
 ~~~~~~~~~~~~~~~~~~~~~~
 
-When BF16 and FP8 vLLM instances share an LMCache server or an L2 store such as
-Mooncake, enable precision isolation on every participating instance:
+When engines with different KV cache precisions (for example BF16 and FP8)
+share an LMCache server or an L2 store such as Mooncake, the vLLM and SGLang
+connectors automatically tag every request with ``lmcache.tag.kv_dtype`` and
+register their worker layouts under the same ``cache_format`` token.
 
-.. code-block:: json
+The server keys its layout registry by ``(model_name, world_size, cache_format)``
+and uses the request's ``kv_dtype`` identity tag to select the matching layout
+for lookup, transfer, cleanup, CacheBlend, QStore/SDK transfers, KV event
+residency, and management prefetch. The model name and cache salt keep their
+existing meanings.
 
-    {
-      "kv_connector": "LMCacheMPConnector",
-      "kv_role": "kv_both",
-      "kv_connector_extra_config": {
-        "lmcache.mp.enable_kv_dtype_isolation": true
-      }
-    }
-
-This option defaults to ``false``. When enabled, the connector fingerprints the
-model dtype, attention cache dtype, skipped layers, Mamba cache dtype, and
-Mamba SSM cache dtype. It adds the resulting ``lmcache.tag.kv_format`` identity
-tag to every request and registers the worker layout under the same token.
-Lookup, transfer, cleanup, CacheBlend, and management prefetch use that format's
-layout. The model name and cache salt keep their existing meanings.
-
-Enable the option consistently on clients using the shared cache, and upgrade
-clients and servers together. Enabling it selects a separate namespace:
-existing untagged entries miss and are recomputed. Disabling it keeps the
-existing namespace and does not prevent mixed-precision collisions. Tagged
-requests never fall back to untagged objects, whose precision is unknown.
-
-``lmcache.tag.kv_format`` is reserved for the engine's precision identity. With
-isolation enabled, the connector overrides conflicting request-supplied values.
-For cache-management operations on tagged objects, pass the token as the
-``kv_format`` entry in ``tags``, alongside any revision, tenant, or LoRA tags.
-
-This fingerprints configured settings. ``auto`` and explicit ``bfloat16`` can
-produce separate namespaces even when they describe the same bytes. It does
-not establish compatibility across platforms with different resolutions of
-``fp8``, quantization scales, weight changes, or arbitrary physical KV layouts.
+Upgrade clients and servers together so registration and request tags match.
+Tagged requests never fall back to untagged layouts, whose precision is
+unknown. For cache-management operations on tagged objects, pass the engine's
+precision token as the ``kv_dtype`` entry in ``tags``, alongside any revision,
+tenant, or LoRA tags.
 
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

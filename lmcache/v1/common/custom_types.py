@@ -365,7 +365,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
         cache_format: Opaque precision token matching the request's
-            ``lmcache.tag.kv_format`` tag; empty selects legacy layouts.
+            ``lmcache.tag.kv_dtype`` tag; empty selects legacy layouts.
     """
 
     instance_id: int
