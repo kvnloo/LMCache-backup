@@ -502,3 +502,21 @@ def test_startup_continues_when_the_check_cannot_read_a_file(monkeypatch, nixl_l
         assert "could not check" in line.getMessage()
     finally:
         ctx.close()
+
+
+@pytest.mark.parametrize("a_dials", [True, False], ids=["a-dials", "b-dials"])
+def test_warns_when_the_peer_cannot_use_rdma(fresh_contexts, nixl_logs, a_dials):
+    ctx_a, _, ctx_b, _ = fresh_contexts
+    # A can use RDMA; B reports that it cannot. Either side may start the
+    # handshake, so A must warn in both cases, and B must not.
+    ctx_a.rdma_usable, ctx_b.rdma_usable = True, False
+    nixl_logs.clear()
+
+    if a_dials:
+        ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    else:
+        ctx_b.get_transfer_channel_client(ctx_a.advertise_url)
+
+    (line,) = [r for r in nixl_logs if r.levelno == logging.WARNING]
+    assert ctx_b.advertise_url in line.getMessage()
+    assert "TCP" in line.getMessage()

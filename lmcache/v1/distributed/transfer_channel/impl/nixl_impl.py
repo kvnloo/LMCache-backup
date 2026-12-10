@@ -95,10 +95,15 @@ class MemRegReq(HandshakeMsgBase):
     sender_agent_name: str
     sender_advertise_url: str
     xfer_descs: bytes
+    # Whether the sender's UCX can use RDMA. None means unknown: the check
+    # did not run, or the sender is an older LMCache that does not send it.
+    rdma_usable: bool | None = None
 
 
 class MemRegResp(HandshakeMsgBase):
     xfer_descs: bytes
+    # Same as MemRegReq.rdma_usable, for the server that replies.
+    rdma_usable: bool | None = None
 
 
 HandshakeMsg = Union[InitReq, InitResp, MemRegReq, MemRegResp]
@@ -340,7 +345,13 @@ class NixlTransferChannelServer(TransferChannelServer):
                     remote_dlist_handle=remote_handle,
                 ),
             )
-            return MemRegResp(xfer_descs=self._ctx.serialized_xfer_descs)
+            self._ctx.warn_if_peer_cannot_use_rdma(
+                req.sender_advertise_url, req.rdma_usable
+            )
+            return MemRegResp(
+                xfer_descs=self._ctx.serialized_xfer_descs,
+                rdma_usable=self._ctx.rdma_usable,
+            )
         else:
             raise ValueError(f"Unexpected handshake message: {type(req)}")
 
@@ -394,7 +405,9 @@ class NixlTransferChannelContext(TransferChannelContext):
         # UCX read when the agent was created. UCX falls back to TCP silently,
         # so this log line is the only sign of it. Skipped for other backends.
         # The check only reads files; if one can't be read, say so and go on,
-        # because a log line must never stop P2P from starting.
+        # because a log line must never stop P2P from starting. The result is
+        # sent to peers in the handshake. None means not checked.
+        self.rdma_usable: bool | None = None
         if "UCX" in backends:
             try:
                 status = check_ucx_rdma(os.environ)
@@ -407,6 +420,7 @@ class NixlTransferChannelContext(TransferChannelContext):
                 )
             else:
                 self._log_rdma_status(status)
+                self.rdma_usable = status.rdma_usable
 
         # Local regions by id. L1 is registered first and is the only one
         # peers see.
@@ -697,6 +711,7 @@ class NixlTransferChannelContext(TransferChannelContext):
                         sender_agent_name=self.agent_name,
                         sender_advertise_url=self.advertise_url,
                         xfer_descs=self.serialized_xfer_descs,
+                        rdma_usable=self.rdma_usable,
                     )
                 )
             )
@@ -704,6 +719,7 @@ class NixlTransferChannelContext(TransferChannelContext):
                 self._recv_handshake(socket, server_url), type=HandshakeMsg
             )
             assert isinstance(memreg_resp, MemRegResp)
+            self.warn_if_peer_cannot_use_rdma(server_url, memreg_resp.rdma_usable)
             remote_xfer_dlist = self.agent.deserialize_descs(memreg_resp.xfer_descs)
             remote_handle = self.agent.prep_xfer_dlist(
                 server_agent_name, remote_xfer_dlist
@@ -716,6 +732,23 @@ class NixlTransferChannelContext(TransferChannelContext):
             remote_agent_name=server_agent_name,
             remote_dlist_handle=remote_handle,
         )
+
+    def warn_if_peer_cannot_use_rdma(
+        self, peer_url: str, peer_rdma_usable: bool | None
+    ) -> None:
+        """Warn when this server can use RDMA but the peer reports it cannot.
+
+        Both ends of a UCX connection use the same transport, so transfers
+        with that peer go over TCP although this server logged at startup that
+        it can use RDMA. The peer's own startup line says why.
+        """
+        if self.rdma_usable and peer_rdma_usable is False:
+            logger.warning(
+                "NIXL transfer channel: peer %s reports that its UCX cannot use "
+                "RDMA, so P2P transfers with it will go over TCP, which is "
+                "several times slower than RDMA. The peer's startup log says why.",
+                peer_url,
+            )
 
     @staticmethod
     def _log_rdma_status(status: UcxRdmaStatus) -> None:

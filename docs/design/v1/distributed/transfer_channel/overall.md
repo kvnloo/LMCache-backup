@@ -214,7 +214,11 @@ points:
   devices under `/sys/class/infiniband`, `UCX_TLS`, `UCX_NET_DEVICES`, access to
   `/dev/infiniband/uverbs*`, and the port states. If RDMA is usable it logs
   INFO; if RDMA devices exist but none is usable it logs one WARNING with the
-  cause. Nothing is sent to peers and the data path is unchanged. This is a
+  cause. Each side also sends its result (`rdma_usable`) in `MemRegReq` and
+  `MemRegResp`. A side that can use RDMA warns when the peer reports that it
+  cannot, because both ends of a UCX connection use one transport. The field
+  defaults to `None`, so peers on older versions still connect, and no warning
+  is logged for them. The data path is unchanged. This is a
   prediction from configuration, not UCX's choice; `UCX_PROTO_INFO=y` prints
   the latter.
 

@@ -301,8 +301,10 @@ server therefore logs at startup which RDMA devices UCX can use:
 When RDMA devices exist but UCX cannot use them, this line is a warning that
 names the cause and the fix: ``UCX_TLS`` or ``UCX_NET_DEVICES`` excludes them,
 the process cannot open ``/dev/infiniband/uverbs*`` (for example, a container
-without the RDMA device plugin), or no port is ``ACTIVE``. Check the log of
-every server: each one reports only its own settings. The line comes from a
+without the RDMA device plugin), or no port is ``ACTIVE``. The two ends of a
+connection use the same transport, so one server that cannot use RDMA makes its
+peers use TCP too. When a server that can use RDMA connects to such a peer, it
+logs a warning that names the peer. The line comes from a
 check of the devices and the UCX environment, not from UCX itself; set
 ``UCX_PROTO_INFO=y`` to have UCX print the transport it selects for each
 operation.
