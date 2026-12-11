@@ -38,22 +38,34 @@ struct MemoryObj4 {
 
 /**
  * Key logic in the kernel implementation:
- * 1. Each thread block is for (BS, NH, HS) part (i.e., a single block in the
- * paged buffer)
- * 2. The thread block is 3D: threadIdx.x strides over the transfer units
- * within a head (at most 32 threads), threadIdx.y selects the head (one head
- * per y index, and threadIdx.z partitions the BS dimension (i.e., number of
- * tokens in the block).
- * 3. Within a thread block, we do loop over the BS dimension with a stride of
- * blockDim.z.
- * 4. The grid will take over (2, NB, NL) dimensions. No matter what the actual
- * layout in memory is, we will calculate the global offset for the start of the
- * block
- * 5. For LMCache, the default object layout is 2LTD, e.g.,
- * [2, L, 256, NH * HS], where 256 means that 256 tokens. The object-side
- * global offset is a policy (ObjectOffset, default TwoLTDObjectOffset), so a
- * launcher can address a different object layout with the same kernel.
+ * 1. Every launch uses a flat 1D CTA of kCtaThreads (256) threads to maximize
+ *    SM occupancy and eliminate intra-block token/head boundary divergence.
+ * 2. Small blocks (< kCtaThreads scalars / threads) are packed up to
+ *    kMaxBlocksPerCta blocks per CTA; large blocks (> kTileBytes) are split
+ *    into kTileBytes tiles across grid.x so all SMs stay saturated.
+ * 3. Contiguous NHD / MLA / single-head HND blocks stream linearly across the
+ *    CTA; multi-head HND blocks partition threads into power-of-two sub-warp
+ *    groups over token-major (token, head) slices; blocked-scale
+ *    (NL_X_NB_BSV_BSS) streams per-token values by warp and coalesces scales
+ *    across all 256 threads.
+ * 4. For LMCache, the default object layout is 2LTD, e.g.,
+ *    [2, L, 256, NH * HS], where 256 means 256 tokens. The object-side
+ *    global offset is a policy (ObjectOffset, default TwoLTDObjectOffset), so
+ *    a launcher can address a different object layout with the same kernel.
  */
+
+constexpr int kCtaThreads = 256;
+constexpr int kMaxBlocksPerCta = 32;
+constexpr size_t kTargetScalarsPerCta = 4 * kCtaThreads;
+constexpr size_t kTileBytes = 32 << 10;  // 32 KiB per large-block tile
+
+__host__ __device__ inline int compute_hnd_sub_width(size_t scalars_per_head) {
+  int sub_width = 1;
+  while (sub_width < 32 && static_cast<size_t>(sub_width) < scalars_per_head) {
+    sub_width <<= 1;
+  }
+  return sub_width;
+}
 
 /**
  * Calculate the offset for the current block in the paged buffer
@@ -122,33 +134,7 @@ __device__ inline size_t calculate_engine_global_offset(
 }
 
 /**
- * Calculate the offset for the current token against the start
- * of the block in the paged buffer.
- */
-template <typename ScalarType, EngineKVFormat format>
-__device__ inline size_t calculate_engine_local_offset(
-    const int token_offset, const int head_idx,
-    const PageBufferShapeDesc shape_desc) {
-  size_t scalars_per_head = shape_desc.scalars_per_head<ScalarType>();
-  size_t scalars_per_token = shape_desc.scalars_per_token<ScalarType>();
-  if constexpr (format == EngineKVFormat::NB_NL_TWO_NH_BS_HS ||
-                format == EngineKVFormat::NL_X_TWO_NB_NH_BS_HS ||
-                format == EngineKVFormat::NL_X_NB_TWO_NH_BS_HS ||
-                format == EngineKVFormat::NL_X_NB_NH_BS_TWO_HS ||
-                format == EngineKVFormat::NL_X_NB_NH_BS_CS) {
-    // HND: [NH, BS, HS] — heads are outermost within a block
-    size_t scalars_per_head_block =
-        shape_desc.bs * scalars_per_head;  // BS * HS
-    return head_idx * scalars_per_head_block + token_offset * scalars_per_head;
-  } else {
-    // NHD: [BS, NH, HS] — tokens are outermost within a block
-    return head_idx * scalars_per_head + token_offset * scalars_per_token;
-  }
-}
-
-/**
  * Calculate the global offset for the current `block` in the LMCache object.
- * The `block` here is the memory region corresponding to a thread-block.
  */
 template <typename ScalarType, EngineKVFormat format>
 __device__ inline size_t calculate_lmcache_global_offset(
@@ -192,19 +178,6 @@ struct TwoLTDObjectOffset {
   }
 };
 
-/**
- * Calculate the local offset for the current token against the start of the
- * block in the LMCache object.
- */
-template <typename ScalarType, EngineKVFormat format>
-__device__ inline size_t calculate_lmcache_local_offset(
-    const int token_offset, const int head_idx,
-    const PageBufferShapeDesc shape_desc) {
-  size_t scalars_per_head = shape_desc.scalars_per_head<ScalarType>();
-  size_t scalars_per_token = shape_desc.scalars_per_token<ScalarType>();
-  return head_idx * scalars_per_head + token_offset * scalars_per_token;
-}
-
 __device__ inline uint4 ld_cs(const uint4* addr) {
 #if defined(__CUDA_ARCH__) && !defined(LMCACHE_DISABLE_STREAMING_IO)
   // Cache-streaming load: some compilers (e.g. MetaX's) don't support this
@@ -230,95 +203,45 @@ __device__ inline void st_cs(uint4* addr, uint4 val) {
 #endif
 }
 
+__device__ inline uint2 ld_cs(const uint2* addr) {
+#if defined(__CUDA_ARCH__) && !defined(LMCACHE_DISABLE_STREAMING_IO)
+  uint2 val;
+  asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+               : "=r"(val.x), "=r"(val.y)
+               : "l"(addr));
+  return val;
+#else
+  return *addr;
+#endif
+}
+
+__device__ inline void st_cs(uint2* addr, uint2 val) {
+#if defined(__CUDA_ARCH__) && !defined(LMCACHE_DISABLE_STREAMING_IO)
+  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+               :
+               : "l"(addr), "r"(val.x), "r"(val.y));
+#else
+  *addr = val;
+#endif
+}
+
 template <typename ScalarType>
-__device__ inline void warp_copy(ScalarType* __restrict__ dst,
-                                 const ScalarType* __restrict__ src,
-                                 size_t num_elements) {
-  int idx = threadIdx.x;
-  int stride = blockDim.x;
-  if constexpr (std::is_same_v<ScalarType, uint4>) {
-    for (size_t i = idx; i < num_elements; i += stride) {
-      st_cs(dst + i, ld_cs(src + i));
-    }
+__device__ inline void copy_unit(ScalarType* __restrict__ dst,
+                                 const ScalarType* __restrict__ src) {
+  if constexpr (std::is_same_v<ScalarType, uint4> ||
+                std::is_same_v<ScalarType, uint2>) {
+    st_cs(dst, ld_cs(src));
   } else {
-    for (size_t i = idx; i < num_elements; i += stride) {
-      dst[i] = src[i];
-    }
+    *dst = *src;
   }
 }
 
-template <typename ScalarType, bool lmcache_to_engine, EngineKVFormat format,
-          typename ObjectOffset>
-__device__ void multi_layer_block_transfer_single_block(
-    ScalarType* __restrict__ lmcache_object, const ObjectOffset object_offset,
-    ScalarType** __restrict__ paged_buffer_ptrs, const int engine_block_idx,
-    const int offset_in_lmcache_block, const PageBufferShapeDesc shape_desc,
-    const int lmcache_chunk_size  // e.g., 256, used to calculate global offset
-                                  // in LMCache object
-) {
-  const int head_idx = threadIdx.y;
-  const int init_token_offset = threadIdx.z;
-  const int token_stride = blockDim.z;
-  const int k_or_v = blockIdx.x;
-  const int layer_idx = blockIdx.z;
-
-  const size_t engine_global_offset =
-      calculate_engine_global_offset<ScalarType, format>(
-          k_or_v, engine_block_idx, layer_idx, shape_desc);
-  const size_t lmcache_global_offset =
-      object_offset.template offset<ScalarType, format>(
-          k_or_v, offset_in_lmcache_block, layer_idx, lmcache_chunk_size,
-          shape_desc);
-  ScalarType* paged_buffer_layer_ptr;
-  if constexpr (format == EngineKVFormat::NB_NL_TWO_BS_NH_HS ||
-                format == EngineKVFormat::NB_NL_TWO_NH_BS_HS) {
-    paged_buffer_layer_ptr = (ScalarType*)paged_buffer_ptrs[0];
-  } else {
-    paged_buffer_layer_ptr = (ScalarType*)paged_buffer_ptrs[layer_idx];
-  }
-
-  if constexpr (format == EngineKVFormat::NL_X_NB_BSV_BSS) {
-    // Blocked page [BSxvals][BSxscales] vs token-major chunk row: two
-    // copies per token (host pins <=4B units, so scale is whole units).
-    const size_t spt = shape_desc.scalars_per_token<ScalarType>();
-    const size_t scale_units = 4 / sizeof(ScalarType);
-    const size_t val_units = spt - scale_units;
-    for (int t = init_token_offset; t < shape_desc.bs; t += token_stride) {
-      ScalarType* eng_vals =
-          paged_buffer_layer_ptr + engine_global_offset + t * val_units;
-      ScalarType* eng_scale = paged_buffer_layer_ptr + engine_global_offset +
-                              shape_desc.bs * val_units + t * scale_units;
-      ScalarType* lmc_row = lmcache_object + lmcache_global_offset + t * spt;
-      if constexpr (lmcache_to_engine) {
-        warp_copy<ScalarType>(eng_vals, lmc_row, val_units);
-        warp_copy<ScalarType>(eng_scale, lmc_row + val_units, scale_units);
-      } else {
-        warp_copy<ScalarType>(lmc_row, eng_vals, val_units);
-        warp_copy<ScalarType>(lmc_row + val_units, eng_scale, scale_units);
-      }
-    }
-    return;
-  }
-
-  for (int token_offset = init_token_offset; token_offset < shape_desc.bs;
-       token_offset += token_stride) {
-    const size_t engine_local_offset =
-        calculate_engine_local_offset<ScalarType, format>(token_offset,
-                                                          head_idx, shape_desc);
-    const size_t lmcache_local_offset =
-        calculate_lmcache_local_offset<ScalarType, format>(
-            token_offset, head_idx, shape_desc);
-    ScalarType* engine_ptr =
-        paged_buffer_layer_ptr + engine_global_offset + engine_local_offset;
-    ScalarType* lmcache_ptr =
-        lmcache_object + lmcache_global_offset + lmcache_local_offset;
-    if constexpr (lmcache_to_engine) {
-      warp_copy<ScalarType>(engine_ptr, lmcache_ptr,
-                            shape_desc.scalars_per_head<ScalarType>());
-    } else {
-      warp_copy<ScalarType>(lmcache_ptr, engine_ptr,
-                            shape_desc.scalars_per_head<ScalarType>());
-    }
+template <typename ScalarType>
+__device__ inline void strided_copy(ScalarType* __restrict__ dst,
+                                    const ScalarType* __restrict__ src,
+                                    size_t start, size_t step, size_t count) {
+  for (size_t i = start; i < count; i += step) {
+    copy_unit(dst + i, src + i);
   }
 }
 
@@ -349,31 +272,210 @@ __global__ void multi_layer_block_transfer_kernel(
     const PageBufferShapeDesc shape_desc,
     const int lmcache_chunk_size,  // e.g., 256, used to calculate global offset
                                    // in LMCache object
-    const int skip_prefix_n_blocks) {
-  // blockIdx.y spans all blocks across all objects (total_blocks).
-  // Derive which object and local block index from the flat index.
-  const int flat_block_idx = blockIdx.y;
-  if (flat_block_idx < skip_prefix_n_blocks) {
+    const int skip_prefix_n_blocks, const int total_blocks,
+    const int blocks_per_cta, const int tiles_per_block,
+    const size_t work_per_tile) {
+  if constexpr (format == EngineKVFormat::NL_X_NB_BSV_BSS &&
+                sizeof(ScalarType) > 4) {
     return;
   }
-  const int obj_idx = flat_block_idx / num_blocks_per_object;
-  const int block_idx_in_object = flat_block_idx % num_blocks_per_object;
 
-  const int engine_block_idx = engine_block_ids[flat_block_idx];
-  multi_layer_block_transfer_single_block<ScalarType, lmcache_to_engine,
-                                          format>(
-      lmcache_object_at<ScalarType>(lmcache_objects, obj_idx), object_offset,
-      paged_buffer_ptrs, engine_block_idx,
-      block_idx_in_object * shape_desc.bs,  // offset in LMCache object
-      shape_desc, lmcache_chunk_size);
+  const int k_or_v = (tiles_per_block == 1)
+                         ? static_cast<int>(blockIdx.x)
+                         : static_cast<int>(blockIdx.x) / tiles_per_block;
+  const int layer_idx = static_cast<int>(blockIdx.z);
+
+  const int cta_begin = static_cast<int>(blockIdx.y) * blocks_per_cta;
+  const int end_block = (cta_begin + blocks_per_cta < total_blocks)
+                            ? (cta_begin + blocks_per_cta)
+                            : total_blocks;
+  const int first_block =
+      (cta_begin > skip_prefix_n_blocks) ? cta_begin : skip_prefix_n_blocks;
+  if (first_block >= end_block) {
+    return;
+  }
+  const int n_blk = end_block - first_block;
+
+  ScalarType* paged_buffer_layer_ptr;
+  if constexpr (format == EngineKVFormat::NB_NL_TWO_BS_NH_HS ||
+                format == EngineKVFormat::NB_NL_TWO_NH_BS_HS) {
+    paged_buffer_layer_ptr = paged_buffer_ptrs[0];
+  } else {
+    paged_buffer_layer_ptr = paged_buffer_ptrs[layer_idx];
+  }
+
+  __shared__ ScalarType* s_eng[kMaxBlocksPerCta];
+  __shared__ ScalarType* s_lmc[kMaxBlocksPerCta];
+  ScalarType* eng_base0 = nullptr;
+  ScalarType* lmc_base0 = nullptr;
+
+  if (blocks_per_cta == 1) {
+    const int obj_idx = first_block / num_blocks_per_object;
+    const int block_idx_in_object = first_block % num_blocks_per_object;
+    const int engine_block_idx =
+        static_cast<int>(engine_block_ids[first_block]);
+    eng_base0 = paged_buffer_layer_ptr +
+                calculate_engine_global_offset<ScalarType, format>(
+                    k_or_v, engine_block_idx, layer_idx, shape_desc);
+    lmc_base0 = lmcache_object_at<ScalarType>(lmcache_objects, obj_idx) +
+                object_offset.template offset<ScalarType, format>(
+                    k_or_v, block_idx_in_object * shape_desc.bs, layer_idx,
+                    lmcache_chunk_size, shape_desc);
+  } else {
+    if (static_cast<int>(threadIdx.x) < n_blk) {
+      const int flat_b = first_block + static_cast<int>(threadIdx.x);
+      const int obj_idx = flat_b / num_blocks_per_object;
+      const int block_idx_in_object = flat_b % num_blocks_per_object;
+      const int engine_block_idx = static_cast<int>(engine_block_ids[flat_b]);
+      s_eng[threadIdx.x] = paged_buffer_layer_ptr +
+                           calculate_engine_global_offset<ScalarType, format>(
+                               k_or_v, engine_block_idx, layer_idx, shape_desc);
+      s_lmc[threadIdx.x] =
+          lmcache_object_at<ScalarType>(lmcache_objects, obj_idx) +
+          object_offset.template offset<ScalarType, format>(
+              k_or_v, block_idx_in_object * shape_desc.bs, layer_idx,
+              lmcache_chunk_size, shape_desc);
+    }
+    __syncthreads();
+  }
+
+  // Branch A: Blocked-scale DSA indexer format [BSxvals][BSxscales].
+  if constexpr (format == EngineKVFormat::NL_X_NB_BSV_BSS) {
+    if constexpr (sizeof(ScalarType) <= 4) {
+      const size_t spt = shape_desc.scalars_per_token<ScalarType>();
+      constexpr size_t scale_units = 4 / sizeof(ScalarType);
+      const size_t val_units = spt - scale_units;
+      const int bs = shape_desc.bs;
+      const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+      const int lane = static_cast<int>(threadIdx.x) & 31;
+      for (int t = warp_id; t < bs; t += (kCtaThreads >> 5)) {
+        ScalarType* eng_vals = eng_base0 + static_cast<size_t>(t) * val_units;
+        ScalarType* lmc_row = lmc_base0 + static_cast<size_t>(t) * spt;
+        if constexpr (lmcache_to_engine) {
+          strided_copy<ScalarType>(eng_vals, lmc_row, lane, 32, val_units);
+        } else {
+          strided_copy<ScalarType>(lmc_row, eng_vals, lane, 32, val_units);
+        }
+      }
+      const size_t total_scales = static_cast<size_t>(bs) * scale_units;
+      ScalarType* eng_scales = eng_base0 + static_cast<size_t>(bs) * val_units;
+      for (size_t s = threadIdx.x; s < total_scales; s += kCtaThreads) {
+        const size_t t = s / scale_units;
+        const size_t u = s % scale_units;
+        ScalarType* eng_p = eng_scales + s;
+        ScalarType* lmc_p = lmc_base0 + t * spt + val_units + u;
+        if constexpr (lmcache_to_engine) {
+          copy_unit(eng_p, lmc_p);
+        } else {
+          copy_unit(lmc_p, eng_p);
+        }
+      }
+    }
+    return;
+  }
+
+  const int tile_idx = (tiles_per_block == 1)
+                           ? 0
+                           : static_cast<int>(blockIdx.x) % tiles_per_block;
+  const size_t sph = shape_desc.scalars_per_head<ScalarType>();
+  const size_t spt = shape_desc.scalars_per_token<ScalarType>();
+  const size_t block_scalars = static_cast<size_t>(shape_desc.bs) * spt;
+  constexpr bool kIsHnd = format_facts(format).is_hnd;
+
+  // Branch B: Contiguous NHD / MLA / single-head HND blocks.
+  if (!kIsHnd || shape_desc.nh == 1) {
+    if (blocks_per_cta == 1) {
+      const size_t tile_start = static_cast<size_t>(tile_idx) * work_per_tile;
+      const size_t tile_end = (tile_start + work_per_tile < block_scalars)
+                                  ? (tile_start + work_per_tile)
+                                  : block_scalars;
+      const size_t tile_count =
+          (tile_end > tile_start) ? (tile_end - tile_start) : 0;
+      if constexpr (lmcache_to_engine) {
+        strided_copy<ScalarType>(eng_base0 + tile_start, lmc_base0 + tile_start,
+                                 threadIdx.x, kCtaThreads, tile_count);
+      } else {
+        strided_copy<ScalarType>(lmc_base0 + tile_start, eng_base0 + tile_start,
+                                 threadIdx.x, kCtaThreads, tile_count);
+      }
+    } else {
+      const uint32_t bs_u32 = static_cast<uint32_t>(block_scalars);
+      const uint32_t total_elems = static_cast<uint32_t>(n_blk) * bs_u32;
+      for (uint32_t idx = threadIdx.x; idx < total_elems; idx += kCtaThreads) {
+        const uint32_t lb = idx / bs_u32;
+        const uint32_t el = idx - lb * bs_u32;
+        if constexpr (lmcache_to_engine) {
+          copy_unit(s_eng[lb] + el, s_lmc[lb] + el);
+        } else {
+          copy_unit(s_lmc[lb] + el, s_eng[lb] + el);
+        }
+      }
+    }
+    return;
+  }
+
+  // Branch C: Multi-head HND ([NH, BS, HS] engine vs [BS, NH, HS] LMCache).
+  if constexpr (kIsHnd) {
+    const int sub_width = compute_hnd_sub_width(sph);
+    const int num_groups = kCtaThreads / sub_width;
+    const int group_id = static_cast<int>(threadIdx.x) / sub_width;
+    const int lane = static_cast<int>(threadIdx.x) & (sub_width - 1);
+    const size_t nh = static_cast<size_t>(shape_desc.nh);
+    const size_t slices_per_block = static_cast<size_t>(shape_desc.bs) * nh;
+    const size_t scalars_per_head_block =
+        static_cast<size_t>(shape_desc.bs) * sph;
+
+    if (blocks_per_cta == 1) {
+      const size_t slice_start = static_cast<size_t>(tile_idx) * work_per_tile;
+      const size_t slice_end = (slice_start + work_per_tile < slices_per_block)
+                                   ? (slice_start + work_per_tile)
+                                   : slices_per_block;
+      for (size_t slice = slice_start + static_cast<size_t>(group_id);
+           slice < slice_end; slice += static_cast<size_t>(num_groups)) {
+        const size_t token_offset = slice / nh;
+        const size_t head_idx = slice - token_offset * nh;
+        ScalarType* eng_p =
+            eng_base0 + head_idx * scalars_per_head_block + token_offset * sph;
+        ScalarType* lmc_p = lmc_base0 + token_offset * spt + head_idx * sph;
+        if constexpr (lmcache_to_engine) {
+          strided_copy<ScalarType>(eng_p, lmc_p, lane, sub_width, sph);
+        } else {
+          strided_copy<ScalarType>(lmc_p, eng_p, lane, sub_width, sph);
+        }
+      }
+    } else {
+      const uint32_t spb_u32 = static_cast<uint32_t>(slices_per_block);
+      const uint32_t nh_u32 = static_cast<uint32_t>(shape_desc.nh);
+      const uint32_t total_slices = static_cast<uint32_t>(n_blk) * spb_u32;
+      for (uint32_t idx = static_cast<uint32_t>(group_id); idx < total_slices;
+           idx += static_cast<uint32_t>(num_groups)) {
+        const uint32_t lb = idx / spb_u32;
+        const uint32_t slice = idx - lb * spb_u32;
+        const uint32_t token_offset = slice / nh_u32;
+        const uint32_t head_idx = slice - token_offset * nh_u32;
+        ScalarType* eng_p =
+            s_eng[lb] + static_cast<size_t>(head_idx) * scalars_per_head_block +
+            static_cast<size_t>(token_offset) * sph;
+        ScalarType* lmc_p = s_lmc[lb] +
+                            static_cast<size_t>(token_offset) * spt +
+                            static_cast<size_t>(head_idx) * sph;
+        if constexpr (lmcache_to_engine) {
+          strided_copy<ScalarType>(eng_p, lmc_p, lane, sub_width, sph);
+        } else {
+          strided_copy<ScalarType>(lmc_p, eng_p, lane, sub_width, sph);
+        }
+      }
+    }
+  }
 }
 
-#define LAUNCH_KERNEL(DIRECTION, FORMAT)                                      \
-  multi_layer_block_transfer_kernel<ScalarType, DIRECTION, FORMAT>            \
-      <<<grid, block, 0, stream>>>(lmcache_objects, object_offset,            \
-                                   paged_buffer_ptrs, block_ids_ptr,          \
-                                   num_blocks_per_object, shape_desc,         \
-                                   lmcache_chunk_size, skip_prefix_n_blocks); \
+#define LAUNCH_KERNEL(DIRECTION, FORMAT)                                       \
+  multi_layer_block_transfer_kernel<ScalarType, DIRECTION, FORMAT>             \
+      <<<grid, block, 0, stream>>>(                                            \
+          lmcache_objects, object_offset, paged_buffer_ptrs, block_ids_ptr,    \
+          num_blocks_per_object, shape_desc, lmcache_chunk_size,               \
+          skip_prefix_n_blocks, total_blocks, blocks_per_cta, tiles_per_block, \
+          work_per_tile);                                                      \
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
 #define DISPATCH_FORMAT(DIRECTION)                                    \
@@ -452,19 +554,59 @@ void launch_multi_layer_block_transfer(
               ") must equal lmcache_chunk_size (", lmcache_chunk_size, ")");
 
   // --- Grid and block dimensions ---
-  int elements_per_head = shape_desc.hs * shape_desc.element_size /
-                          static_cast<int>(sizeof(ScalarType));
-  int thread_dim_x = std::min(elements_per_head, 32);
-  int thread_dim_y = shape_desc.nh;
-  TORCH_CHECK(thread_dim_y <= 32, "Number of heads (", thread_dim_y,
-              ") exceeds max threads per block in y-dim (32). This"
-              " should never happen in normal LLMs");
-  int thread_dim_z =
-      std::min(shape_desc.bs, 1024 / (thread_dim_x * thread_dim_y));
-  thread_dim_z = std::min(thread_dim_z, 64);  // max threads per block in z-dim
+  const size_t sph = shape_desc.scalars_per_head<ScalarType>();
+  const size_t spt = shape_desc.scalars_per_token<ScalarType>();
+  const size_t block_scalars = static_cast<size_t>(shape_desc.bs) * spt;
+  const size_t kTileScalars = kTileBytes / sizeof(ScalarType);
+  const bool multi_head_hnd =
+      format_facts(engine_kv_format).is_hnd && shape_desc.nh > 1;
+  const bool blocked_scale =
+      (engine_kv_format == EngineKVFormat::NL_X_NB_BSV_BSS);
 
-  dim3 block(thread_dim_x, thread_dim_y, thread_dim_z);
-  dim3 grid(shape_desc.kv_size, total_blocks, shape_desc.nl);
+  int blocks_per_cta = 1;
+  int tiles_per_block = 1;
+  size_t work_per_tile = block_scalars;
+
+  if (!blocked_scale && !multi_head_hnd) {
+    if (block_scalars > 0 && block_scalars < static_cast<size_t>(kCtaThreads)) {
+      const int target = static_cast<int>(kTargetScalarsPerCta / block_scalars);
+      blocks_per_cta =
+          std::min(kMaxBlocksPerCta,
+                   std::min(std::max(1, total_blocks), std::max(1, target)));
+    } else if (block_scalars > kTileScalars) {
+      tiles_per_block =
+          static_cast<int>((block_scalars + kTileScalars - 1) / kTileScalars);
+      work_per_tile = kTileScalars;
+    }
+  } else if (multi_head_hnd) {
+    const int sub_width = compute_hnd_sub_width(sph);
+    const size_t slices_per_block =
+        static_cast<size_t>(shape_desc.bs) * shape_desc.nh;
+    const size_t threads_per_block_item =
+        slices_per_block * static_cast<size_t>(sub_width);
+    work_per_tile = slices_per_block;
+
+    if (threads_per_block_item > 0 &&
+        threads_per_block_item < static_cast<size_t>(kCtaThreads) &&
+        block_scalars < static_cast<size_t>(kCtaThreads)) {
+      const int target = static_cast<int>(
+          (4 * static_cast<size_t>(kCtaThreads)) / threads_per_block_item);
+      blocks_per_cta =
+          std::min(kMaxBlocksPerCta,
+                   std::min(std::max(1, total_blocks), std::max(1, target)));
+    } else if (block_scalars > kTileScalars) {
+      const size_t slices_per_tile =
+          std::max<size_t>(1, kTileScalars / std::max<size_t>(sph, 1));
+      tiles_per_block = static_cast<int>(
+          (slices_per_block + slices_per_tile - 1) / slices_per_tile);
+      work_per_tile = slices_per_tile;
+    }
+  }
+
+  dim3 block(kCtaThreads, 1, 1);
+  dim3 grid(shape_desc.kv_size * tiles_per_block,
+            (total_blocks + blocks_per_cta - 1) / blocks_per_cta,
+            shape_desc.nl);
 
   if (direction == TransferDirection::H2D) {
     DISPATCH_FORMAT(true);
@@ -478,8 +620,8 @@ void launch_multi_layer_block_transfer(
 
 /**
  * Transfer-unit (vectorisation width) selection. Calls
- * `fn(TransferUnit<T>{})` with the widest unit T the head row allows; the
- * callback recovers it with
+ * `fn(TransferUnit<T>{})` with the widest unit T the head row and block stride
+ * allow; the callback recovers it with
  * `using ScalarType = typename decltype(transfer_unit)::type;`.
  */
 template <typename T>
@@ -490,9 +632,19 @@ struct TransferUnit {
 template <typename Fn>
 void dispatch_by_transfer_unit(const PageBufferShapeDesc& shape_desc,
                                EngineKVFormat engine_kv_format, const Fn& fn) {
-  int head_bytes = shape_desc.hs * shape_desc.element_size;
+  const size_t head_bytes =
+      static_cast<size_t>(shape_desc.hs) * shape_desc.element_size;
+  const size_t stride_elems =
+      shape_desc.block_stride_elems > 0
+          ? static_cast<size_t>(shape_desc.block_stride_elems)
+          : static_cast<size_t>(shape_desc.bs) * shape_desc.nh * shape_desc.hs;
+  const size_t stride_bytes = stride_elems * shape_desc.element_size;
+
   TORCH_CHECK(head_bytes % sizeof(uint16_t) == 0, "head_size * element_size (",
               head_bytes, ") must be divisible by 2 for vectorized access");
+  TORCH_CHECK(stride_bytes % sizeof(uint16_t) == 0,
+              "block_stride_elems * element_size (", stride_bytes,
+              ") must be divisible by 2 for vectorized access");
 
   if (engine_kv_format == EngineKVFormat::NL_X_NB_BSV_BSS) {
     // Blocked-scale indexer cache: the per-token fp32 scale must be a whole
@@ -500,13 +652,20 @@ void dispatch_by_transfer_unit(const PageBufferShapeDesc& shape_desc,
     TORCH_CHECK(head_bytes % sizeof(uint32_t) == 0,
                 "NL_X_NB_BSV_BSS row bytes (", head_bytes,
                 ") must be divisible by 4");
+    TORCH_CHECK(stride_bytes % sizeof(uint32_t) == 0,
+                "NL_X_NB_BSV_BSS block stride bytes (", stride_bytes,
+                ") must be divisible by 4");
     fn(TransferUnit<uint32_t>{});
     return;
   }
 
-  if (head_bytes % sizeof(uint4) == 0) {
+  if (head_bytes % sizeof(uint4) == 0 && stride_bytes % sizeof(uint4) == 0) {
     fn(TransferUnit<uint4>{});  // 16 bytes per copy
-  } else if (head_bytes % sizeof(uint32_t) == 0) {
+  } else if (head_bytes % sizeof(uint2) == 0 &&
+             stride_bytes % sizeof(uint2) == 0) {
+    fn(TransferUnit<uint2>{});  // 8 bytes per copy
+  } else if (head_bytes % sizeof(uint32_t) == 0 &&
+             stride_bytes % sizeof(uint32_t) == 0) {
     fn(TransferUnit<uint32_t>{});  // 4 bytes per copy
   } else {
     fn(TransferUnit<uint16_t>{});  // 2 bytes per copy (minimum granularity)

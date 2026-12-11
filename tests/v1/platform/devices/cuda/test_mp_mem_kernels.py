@@ -37,6 +37,8 @@ def _create_random_tensor(
 ) -> torch.Tensor:
     if dtype == torch.float8_e4m3fn:
         return torch.rand(shape, dtype=torch.bfloat16, device=device).to(dtype)
+    if not dtype.is_floating_point:
+        return torch.randint(0, 256, shape, dtype=dtype, device=device)
     return torch.rand(shape, dtype=dtype, device=device)
 
 
@@ -55,11 +57,13 @@ FMT_FLASH_INFER = lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS
 FMT_MLA = lmcache_native.EngineKVFormat.NL_X_NB_BS_HS
 FMT_NORMAL_HND = lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS
 FMT_FLASH_INFER_HND = lmcache_native.EngineKVFormat.NL_X_NB_TWO_NH_BS_HS
+FMT_CROSS_LAYER_HND = lmcache_native.EngineKVFormat.NB_NL_TWO_NH_BS_HS
 FMT_VLLM_FUSED_HND = lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_TWO_HS
 FMT_VLLM_FUSED_NHD = lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_TWO_HS
 FMT_VLLM_CS_HND = lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS
 FMT_VLLM_CS_NHD = lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS
 FMT_SGLANG_COMPONENT = lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_HS
+FMT_BLOCKED_SCALE = lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS
 
 # Format parameters: (engine_kv_format, num_layers, num_heads, head_size, is_mla)
 # The is_mla column really means "kv_size == 1": the fused-K/V and content-size
@@ -73,6 +77,7 @@ FORMAT_PARAMS = [
     (FMT_MLA, 4, 1, 576, True),
     (FMT_NORMAL_HND, 4, 8, 128, False),
     (FMT_FLASH_INFER_HND, 4, 8, 128, False),
+    (FMT_CROSS_LAYER_HND, 4, 8, 128, False),
     (FMT_VLLM_FUSED_HND, 4, 8, 256, True),
     (FMT_VLLM_FUSED_NHD, 4, 8, 256, True),
     (FMT_VLLM_CS_HND, 4, 8, 256, True),
@@ -99,6 +104,9 @@ def create_vllm_tensors(
         return [_create_random_tensor(shape, dtype, device) for _ in range(nl)]
     elif engine_kv_format == FMT_CROSS_LAYER:
         shape = [nb, nl, 2, bs, nh, hs]
+        return [_create_random_tensor(shape, dtype, device)]
+    elif engine_kv_format == FMT_CROSS_LAYER_HND:
+        shape = [nb, nl, 2, nh, bs, hs]
         return [_create_random_tensor(shape, dtype, device)]
     elif engine_kv_format == FMT_FLASH_INFER:
         shape = [nb, 2, bs, nh, hs]
@@ -140,6 +148,9 @@ def create_zero_vllm_tensors(
         return [_create_zero_tensor(shape, dtype, device) for _ in range(nl)]
     elif engine_kv_format == FMT_CROSS_LAYER:
         shape = [nb, nl, 2, bs, nh, hs]
+        return [_create_zero_tensor(shape, dtype, device)]
+    elif engine_kv_format == FMT_CROSS_LAYER_HND:
+        shape = [nb, nl, 2, nh, bs, hs]
         return [_create_zero_tensor(shape, dtype, device)]
     elif engine_kv_format == FMT_FLASH_INFER:
         shape = [nb, 2, bs, nh, hs]
@@ -201,7 +212,7 @@ def get_block_data(
             results.append(vllm_tensors[layer_idx][:, block_idx, :, :, :].clone())
         elif engine_kv_format == FMT_NORMAL_HND:
             results.append(vllm_tensors[layer_idx][:, block_idx, :, :, :].clone())
-        elif engine_kv_format == FMT_CROSS_LAYER:
+        elif engine_kv_format in (FMT_CROSS_LAYER, FMT_CROSS_LAYER_HND):
             results.append(vllm_tensors[0][block_idx, layer_idx, :, :, :, :].clone())
         elif engine_kv_format == FMT_FLASH_INFER:
             results.append(vllm_tensors[layer_idx][block_idx, :, :, :, :].clone())
@@ -239,6 +250,7 @@ def call_block_kernel(
     is_mla: bool,
     tokens_per_object: int,
     skip_prefix_n_blocks: int = 0,
+    block_stride_elems: int = 0,
 ) -> None:
     device = vllm_tensors[0].device
 
@@ -250,6 +262,7 @@ def call_block_kernel(
     shape_desc.nh = nh
     shape_desc.hs = hs
     shape_desc.element_size = vllm_tensors[0].element_size()
+    shape_desc.block_stride_elems = block_stride_elems
 
     ptrs = [t.data_ptr() for t in vllm_tensors]
     paged_buffer_ptrs_tensor = torch.tensor(ptrs, dtype=torch.int64, device=device)
@@ -291,6 +304,7 @@ TOTAL_BLOCKS = NUM_MEMORY_OBJECTS * BLOCKS_PER_OBJECT  # 64
         "mla",
         "normal_hnd",
         "flash_infer_hnd",
+        "cross_layer_hnd",
         "vllm_fused_hnd",
         "vllm_fused_nhd",
         "vllm_cs_hnd",
@@ -399,6 +413,7 @@ def test_block_transfer_roundtrip(
         "mla",
         "normal_hnd",
         "flash_infer_hnd",
+        "cross_layer_hnd",
         "vllm_fused_hnd",
         "vllm_fused_nhd",
         "vllm_cs_hnd",
@@ -635,3 +650,228 @@ def test_block_transfer_roundtrip_large_block(dtype, mem_device):
             assert torch.equal(src_data[layer_idx], tgt_data[layer_idx]), (
                 f"Mismatch at block index {i}, layer {layer_idx}"
             )
+
+
+def _assert_roundtrip(
+    fmt,
+    nl,
+    nb,
+    bs,
+    nh,
+    hs,
+    is_mla,
+    dtype,
+    tokens_per_obj,
+    num_objs,
+    mem_device=torch_device_type,
+    skip=0,
+):
+    device, mem_dev = torch.device(torch_device_type), torch.device(mem_device)
+    total_blocks = num_objs * (tokens_per_obj // bs)
+    src = create_vllm_tensors(fmt, nl, nb, bs, nh, hs, dtype, device)
+    dst = create_zero_vllm_tensors(fmt, nl, nb, bs, nh, hs, dtype, device)
+    mem = create_memory_objects(
+        1 if is_mla else 2, nl, tokens_per_obj, nh * hs, num_objs, dtype, mem_dev
+    )
+    d2h_ids = list(range(total_blocks))
+    h2d_ids = list(range(total_blocks, 2 * total_blocks))
+    for tensors, ids, direction in (
+        (src, d2h_ids, lmcache_native.TransferDirection.D2H),
+        (dst, h2d_ids, lmcache_native.TransferDirection.H2D),
+    ):
+        call_block_kernel(
+            tensors,
+            mem,
+            ids,
+            fmt,
+            direction,
+            nl,
+            nb,
+            bs,
+            nh,
+            hs,
+            is_mla,
+            tokens_per_obj,
+            skip_prefix_n_blocks=skip,
+        )
+    torch_dev.synchronize()
+    for i in range(skip):
+        for blk in get_block_data(dst, fmt, nl, bs, nh, h2d_ids[i]):
+            assert blk.view(torch.uint8).sum().item() == 0
+    for i in range(skip, total_blocks):
+        s_blk = get_block_data(src, fmt, nl, bs, nh, d2h_ids[i])
+        t_blk = get_block_data(dst, fmt, nl, bs, nh, h2d_ids[i])
+        for l_idx in range(nl):
+            assert torch.equal(s_blk[l_idx], t_blk[l_idx])
+
+
+def test_block_transfer_hnd_more_than_32_heads():
+    """Verify multi-head HND with nh=40 (>32) succeeds and matches bit-for-bit."""
+    _assert_roundtrip(FMT_NORMAL_HND, 2, 32, 16, 40, 64, False, torch.bfloat16, 64, 2)
+
+
+@pytest.mark.parametrize(
+    "fmt,nh,hs,is_mla",
+    [
+        (FMT_MLA, 1, 576, True),
+        (FMT_SGLANG_COMPONENT, 2, 128, True),
+        (FMT_NORMAL_HND, 2, 128, False),
+    ],
+    ids=["bs1_mla_fp8", "bs1_nhd_fp8", "bs1_hnd_fp8"],
+)
+def test_block_transfer_bs1_packed_cross_object_and_mid_cta_skip(fmt, nh, hs, is_mla):
+    """Verify bs=1 multi-block packing across objects with mid-CTA skip_prefix=19."""
+    _assert_roundtrip(
+        fmt, 2, 300, 1, nh, hs, is_mla, torch.float8_e4m3fn, 32, 4, skip=19
+    )
+
+
+@pytest.mark.parametrize(
+    "fmt,bs,hs,block_stride_elems",
+    [
+        (FMT_VLLM_CS_HND, 32, 584, 116928),  # DeepSeek-V4.1 SWA uint2 path
+        (FMT_VLLM_CS_NHD, 16, 128, 2056),  # 8B-aligned non-16B stride -> uint2
+        (FMT_VLLM_CS_NHD, 16, 128, 2052),  # 4B-aligned non-8B stride -> uint32_t
+        (FMT_VLLM_CS_NHD, 16, 128, 2050),  # 2B-aligned non-4B stride -> uint16_t
+    ],
+    ids=["swa_hs584_uint2", "stride_8b_uint2", "stride_4b_u32", "stride_2b_u16"],
+)
+def test_block_transfer_uint2_and_padded_stride_sentinel(
+    fmt, bs, hs, block_stride_elems
+):
+    """Verify uint2 streaming, stride-alignment guard, and 0x5A gap sentinel."""
+    device = torch.device(torch_device_type)
+    nl, nb, nh, tokens_per_obj, num_objs = 2, 16, 1, bs * 2, 2
+    total_blocks, tight, sentinel = num_objs * 2, bs * nh * hs, 0x5A
+    src_full = [
+        torch.full((nb, block_stride_elems), sentinel, dtype=torch.uint8, device=device)
+        for _ in range(nl)
+    ]
+    dst_full = [
+        torch.full((nb, block_stride_elems), sentinel, dtype=torch.uint8, device=device)
+        for _ in range(nl)
+    ]
+    for s, d in zip(src_full, dst_full, strict=True):
+        s[:, :tight] = torch.randint(
+            0, 256, (nb, tight), dtype=torch.uint8, device=device
+        )
+        d[:, :tight] = 0
+    mem = [
+        torch.zeros((1, nl, tokens_per_obj, nh * hs), dtype=torch.uint8, device=device)
+        for _ in range(num_objs)
+    ]
+    d2h_ids, h2d_ids = (
+        list(range(total_blocks)),
+        list(range(total_blocks, 2 * total_blocks)),
+    )
+    for tensors, ids, direction in (
+        (src_full, d2h_ids, lmcache_native.TransferDirection.D2H),
+        (dst_full, h2d_ids, lmcache_native.TransferDirection.H2D),
+    ):
+        call_block_kernel(
+            tensors,
+            mem,
+            ids,
+            fmt,
+            direction,
+            nl,
+            nb,
+            bs,
+            nh,
+            hs,
+            True,
+            tokens_per_obj,
+            block_stride_elems=block_stride_elems,
+        )
+    torch_dev.synchronize()
+    for l_idx in range(nl):
+        assert torch.all(dst_full[l_idx][:, tight:] == sentinel)
+        for i in range(total_blocks):
+            assert torch.equal(
+                src_full[l_idx][d2h_ids[i], :tight],
+                dst_full[l_idx][h2d_ids[i], :tight],
+            )
+
+
+def test_block_transfer_blocked_scale_roundtrip():
+    """Verify NL_X_NB_BSV_BSS blocked-scale D2H/H2D roundtrip via block kernel."""
+    device = torch.device(torch_device_type)
+    nl, nb, bs, nh, hs, tokens_per_obj, num_objs = 2, 16, 64, 1, 132, 128, 2
+    val_bytes, total_blocks = hs - 4, num_objs * 2
+    src = [
+        torch.randint(0, 256, (nb, bs * hs), dtype=torch.uint8, device=device)
+        for _ in range(nl)
+    ]
+    dst = [
+        torch.zeros((nb, bs * hs), dtype=torch.uint8, device=device) for _ in range(nl)
+    ]
+    mem = [
+        torch.zeros((1, nl, tokens_per_obj, hs), dtype=torch.uint8, device=device)
+        for _ in range(num_objs)
+    ]
+    d2h_ids, h2d_ids = (
+        list(range(total_blocks)),
+        list(range(total_blocks, 2 * total_blocks)),
+    )
+    call_block_kernel(
+        src,
+        mem,
+        d2h_ids,
+        FMT_BLOCKED_SCALE,
+        lmcache_native.TransferDirection.D2H,
+        nl,
+        nb,
+        bs,
+        nh,
+        hs,
+        True,
+        tokens_per_obj,
+    )
+    torch_dev.synchronize()
+    for i, blk_id in enumerate(d2h_ids):
+        obj_idx, local_b = i // 2, i % 2
+        for l_idx in range(nl):
+            flat_blk = src[l_idx][blk_id]
+            expected = torch.cat(
+                [
+                    flat_blk[: bs * val_bytes].view(bs, val_bytes),
+                    flat_blk[bs * val_bytes :].view(bs, 4),
+                ],
+                dim=1,
+            )
+            assert torch.equal(
+                mem[obj_idx][0, l_idx, local_b * bs : (local_b + 1) * bs], expected
+            )
+    call_block_kernel(
+        dst,
+        mem,
+        h2d_ids,
+        FMT_BLOCKED_SCALE,
+        lmcache_native.TransferDirection.H2D,
+        nl,
+        nb,
+        bs,
+        nh,
+        hs,
+        True,
+        tokens_per_obj,
+    )
+    torch_dev.synchronize()
+    for l_idx in range(nl):
+        for i in range(total_blocks):
+            assert torch.equal(src[l_idx][d2h_ids[i]], dst[l_idx][h2d_ids[i]])
+
+
+@pytest.mark.parametrize(
+    "mem_device", [torch_device_type, "cpu"], ids=["mem_gpu", "mem_cpu"]
+)
+def test_block_transfer_mamba_and_large_hs_hnd_multi_tile(mem_device):
+    """Verify 32 KiB multi-tile on folded Mamba state and large-hs multi-head HND."""
+    # Folded Mamba state: [NB, 1, 1, 262144] uint8 (256 KiB/block -> 8 tiles)
+    _assert_roundtrip(
+        FMT_SGLANG_COMPONENT, 2, 8, 1, 1, 262144, True, torch.uint8, 1, 4, mem_device
+    )
+    # Large-hs multi-head HND (bs=1, nh=2, hs=4096 bf16): must not pack!
+    _assert_roundtrip(
+        FMT_NORMAL_HND, 2, 8, 1, 2, 4096, False, torch.bfloat16, 1, 4, mem_device
+    )
