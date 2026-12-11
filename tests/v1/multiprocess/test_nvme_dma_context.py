@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock
+import threading
 
 # Third Party
 import pytest
@@ -28,7 +29,9 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAFlushResult,
     UnconfirmedDMAError,
+    retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
@@ -46,6 +49,7 @@ CHUNK = 16
 CHUNK_BYTES = 5000  # not a whole page: the aligned path pads it
 PAGE = 4096
 MAIN = 1
+WAIT_S = 10
 
 
 class FakeStream:
@@ -65,13 +69,33 @@ class Log:
 
 
 class LoggedStreams(Streams):
-    """Fake streams whose drains show up in the log, between the kernels."""
+    """Fake streams whose drains show up in the log, between the kernels.
+
+    The current stream is per thread, as on a device. A held stream does
+    not drain until release.
+    """
 
     def __init__(self, log: Log) -> None:
+        self._local = threading.local()
         super().__init__()
         self._log = log
+        self.held: set[int] = set()
+        self.release = threading.Event()
+        self.waiting = threading.Event()
+
+    @property
+    def current(self) -> Any:
+        return getattr(self._local, "stream", None)
+
+    @current.setter
+    def current(self, stream: Any) -> None:
+        self._local.stream = stream
 
     def synchronize(self, device: object, stream: Any) -> None:
+        if stream.handle in self.held:
+            self.waiting.set()
+            if not self.release.wait(WAIT_S):
+                raise AssertionError("the held stream was never released")
         super().synchronize(device, stream)
         self._log.events.append(("sync", stream.handle))
 
@@ -81,6 +105,10 @@ class FakeDevice:
 
     def __init__(self, streams: Streams) -> None:
         self._streams = streams
+
+    @contextmanager
+    def device(self, device: object) -> Iterator[None]:
+        yield
 
     @contextmanager
     def stream(self, stream: FakeStream) -> Iterator[None]:
@@ -433,3 +461,340 @@ def test_close_releases_the_slot_streams_then_the_slots(setup):
     assert released[:4] == [("deregister_stream", h) for h in range(101, 105)]
     assert [c[1] for c in released if c[0] == "deregister_buffer"] == staging_ptrs
     assert released[4:].count(("deregister_stream", MAIN)) == 1
+
+
+# ------------------------------------------------------------------ #
+#  Inside retrieve_dma_contexts: the handler only queues
+# ------------------------------------------------------------------ #
+
+
+class Flushed:
+    """What a flush reported, and a wait for it."""
+
+    def __init__(self) -> None:
+        self.outcomes: list[DMAFlushResult] = []
+        self.thread: threading.Thread | None = None
+        self._done = threading.Event()
+
+    def __call__(self, outcome: DMAFlushResult) -> None:
+        self.outcomes.append(outcome)
+        self.thread = threading.current_thread()
+        self._done.set()
+
+    def wait(self) -> DMAFlushResult:
+        assert self._done.wait(WAIT_S), "the flush never reported"
+        (outcome,) = self.outcomes
+        return outcome
+
+
+def _stored(setup: Setup, context, objects) -> torch.Tensor:
+    """Store random chunks; return them and clear the KV tensor and log."""
+    setup.kv.copy_(torch.randint(0, 256, setup.kv.shape, dtype=torch.uint8))
+    stored = setup.kv[: len(objects)].clone()
+    _transfer(context, objects, D2H)
+    setup.kv.zero_()
+    setup.log.events.clear()
+    return stored
+
+
+def test_a_queued_run_returns_before_its_io_and_the_flush_reports_after(setup):
+    """The handler does not wait for a read: the flush reports, on another
+    thread, once every chunk is scattered and its slot stream drained."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(6)
+    stored = _stored(setup, context, objects)
+    setup.streams.held = {101, 102, 103, 104}
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    # Both calls returned with the first read still undrained.
+    assert setup.streams.waiting.wait(WAIT_S)
+    assert flushed.outcomes == [] and _kernels(setup.log) == []
+    setup.streams.release.set()
+    assert flushed.wait() is DMAFlushResult.OK
+    assert flushed.thread is not threading.current_thread()
+    assert torch.equal(setup.kv[:6], stored)
+    events = [event for event in setup.log.events if event[0] != "wait"]
+    scatters = [at for at, event in enumerate(events) if event[0] == "kernel"]
+    assert len(scatters) == 6
+    for at in scatters:
+        assert events[at + 1] == ("sync", events[at][2])
+
+
+def test_a_queued_short_read_fails_the_request_with_nothing_scattered_after(setup):
+    """The flush reports FAILED after every slot drained; the next request
+    overlaps again."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(6)
+    _stored(setup, context, objects)
+    setup.backend.slab.short_by = 100
+    setup.backend.slab.short_at = {objects[2].slab_offset}
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    assert flushed.wait() is DMAFlushResult.FAILED
+    assert [index for index, _ in _kernels(setup.log)] == [0, 1]
+    setup.backend.slab.short_by = 0
+    again = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.OK, again)
+    assert again.wait() is DMAFlushResult.OK
+    assert setup.ordered == []
+
+
+def test_a_queued_short_write_fails_the_request(setup):
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(6)
+    setup.backend.slab.short_by = 100
+    setup.backend.slab.short_at = {objects[5].slab_offset}
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, D2H)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    assert flushed.wait() is DMAFlushResult.FAILED
+
+
+def test_a_queued_run_whose_slot_cannot_be_drained_is_unconfirmed(setup):
+    """The flush says a DMA may still run; nothing stages in the slots again
+    and close neither deregisters nor frees them."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(6)
+    setup.streams.failing.add(102)
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    assert flushed.wait() is DMAFlushResult.UNCONFIRMED
+    setup.streams.failing.clear()
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    assert not nvme.maybe_execute_bulky_transfer(MagicMock())
+    with pytest.raises(RuntimeError, match="slots"):
+        nvme.run_step(_step(setup, 0, objects[0], [], H2D))
+    calls = len(setup.backend.calls)
+    nvme.close()
+    assert setup.backend.calls[calls:] == []
+
+
+def test_the_runs_of_one_request_share_the_slots(setup):
+    """A later run's chunks take slots as they free up; one flush covers
+    every run."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(8)
+    stored = _stored(setup, context, objects)
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects[:3], H2D)
+        _transfer(context, [None] * 3 + objects[3:], H2D, skip=3 * CHUNK)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    assert flushed.wait() is DMAFlushResult.OK
+    assert torch.equal(setup.kv, stored)
+    slots = [stream for _, stream in _kernels(setup.log)]
+    assert len(set(slots)) == 4 and MAIN not in slots
+
+
+def _queue_two_requests(setup: Setup, context, objects) -> tuple[Flushed, Flushed]:
+    """Two chunks each: the first request on slot streams 101 and 102.
+
+    Both are queued while the pipeline thread is kept busy, so it finds the
+    second request queued when it gets to the first one's chunks."""
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    busy, go_on = threading.Event(), threading.Event()
+
+    def keep_busy(outcome: DMAFlushResult) -> None:
+        busy.set()
+        assert go_on.wait(WAIT_S)
+
+    with retrieve_dma_contexts() as contexts:
+        contexts.get(TransferEngine.NVME_DMA, lambda: nvme)
+        contexts.flush(DMAFlushResult.OK, keep_busy)
+    assert busy.wait(WAIT_S)
+    first, second = Flushed(), Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects[:2], H2D)
+        contexts.flush(DMAFlushResult.OK, first)
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, [None] * 2 + objects[2:], H2D, skip=2 * CHUNK)
+        contexts.flush(DMAFlushResult.OK, second)
+    go_on.set()
+    return first, second
+
+
+def test_the_next_request_starts_while_the_previous_one_is_in_the_slots(setup):
+    """Its chunks take the free slots; each request reports for itself."""
+    _start_slab()
+    context = setup.cache_context()
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    assert nvme.requests_may_overlap()
+    objects = _objects(4)
+    stored = _stored(setup, context, objects)
+    setup.streams.held = {101, 102}
+    first, second = _queue_two_requests(setup, context, objects)
+    assert setup.streams.waiting.wait(WAIT_S)
+    assert first.outcomes == []
+    assert _waits(setup.log, 103) == {MAIN} and _waits(setup.log, 104) == {MAIN}
+    setup.streams.release.set()
+    assert first.wait() is DMAFlushResult.OK and second.wait() is DMAFlushResult.OK
+    assert torch.equal(setup.kv[:4], stored)
+
+
+def test_a_failed_read_fails_every_request_with_a_chunk_in_the_slots(setup):
+    """The slots are drained, so the next request's reads are lost with it:
+    nothing of either is scattered. The request after them overlaps again."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(4)
+    _stored(setup, context, objects)
+    setup.backend.slab.short_by = 100
+    setup.backend.slab.short_at = {objects[0].slab_offset}
+    setup.streams.held = {101, 102}
+    first, second = _queue_two_requests(setup, context, objects)
+    assert setup.streams.waiting.wait(WAIT_S)
+    setup.streams.release.set()
+    assert first.wait() is DMAFlushResult.FAILED
+    assert second.wait() is DMAFlushResult.FAILED
+    assert _kernels(setup.log) == []
+    setup.backend.slab.short_by = 0
+    setup.streams.held = set()
+    again = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.OK, again)
+    assert again.wait() is DMAFlushResult.OK
+    assert setup.ordered == []
+
+
+def test_without_slot_streams_requests_do_not_overlap(setup):
+    _start_slab(0)
+    nvme = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
+    assert not nvme.requests_may_overlap()
+
+
+def test_a_queued_run_keeps_its_own_block_ids(setup, monkeypatch):
+    """The cache context restages its block id buffer while the run waits."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(2)
+    _stored(setup, context, objects)
+    seen: list[list[int]] = []
+
+    def run_staged_loop(
+        cache_context, block_ids_gpu, memory_objs, *args, run_step, chunk_range
+    ) -> None:
+        for index in range(*chunk_range):
+            step = _step(setup, index, memory_objs[index], block_ids_gpu, H2D)
+            launch = step.launch_kernels
+
+            def logged(staging, ids, launch=launch) -> None:
+                seen.append(ids[0].tolist())
+                launch(staging, ids)
+
+            step.launch_kernels = logged
+            run_step(step)
+
+    monkeypatch.setattr(nvme_dma, "run_staged_loop", run_staged_loop)
+    setup.streams.held = {101, 102, 103, 104}
+    block_ids = torch.tensor([7, 8])
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        transfer_kv_per_object_group(
+            context,
+            block_ids_gpu=[block_ids],
+            memory_objs=objects,
+            object_group_id=0,
+            batch_size=4,
+            skip_first_n_tokens=0,
+            direction=H2D,
+            transfer_key="test",
+            block_ids_host=[[7, 8]],
+        )
+        contexts.flush(DMAFlushResult.OK, flushed)
+    assert setup.streams.waiting.wait(WAIT_S)
+    block_ids.fill_(-1)
+    setup.streams.release.set()
+    assert flushed.wait() is DMAFlushResult.OK
+    assert seen == [[7, 8], [7, 8]]
+
+
+def test_an_ordered_step_waits_for_the_slots_it_stages_in(setup):
+    """It uses the same slots, so it runs once the queued run left them, on
+    the cache context's stream."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(4)
+    _stored(setup, context, objects)
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    ran: list[tuple[int, list[tuple[Any, ...]]]] = []
+
+    def launch(staging, ids) -> None:
+        ran.append((setup.streams.current.handle, list(setup.log.events)))
+
+    ordered = StepTransfer(
+        _objects(1),
+        [],
+        lambda staging: [staging.get_temp_object_group_buffer(0, 0)],
+        launch,
+        D2H,
+    )
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.get(TransferEngine.NVME_DMA, lambda: nvme).run_step(ordered)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    assert flushed.wait() is DMAFlushResult.OK
+    ((stream, before),) = ran
+    assert stream == MAIN
+    assert [index for index, _ in _kernels(setup.log)] == [0, 1, 2, 3]
+    assert len([event for event in before if event[0] == "kernel"]) == 4
+
+
+def test_a_failed_handler_still_waits_for_what_it_queued(setup):
+    """The request failed elsewhere, but its locks are released only once
+    the queued run is out of the slots."""
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(6)
+    _stored(setup, context, objects)
+    setup.streams.held = {101, 102, 103, 104}
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.FAILED, flushed)
+    assert setup.streams.waiting.wait(WAIT_S)
+    assert flushed.outcomes == []
+    setup.streams.release.set()
+    assert flushed.wait() is DMAFlushResult.FAILED
+
+
+def test_close_finishes_what_is_queued_before_it_releases_the_slots(setup):
+    _start_slab()
+    context = setup.cache_context()
+    objects = _objects(6)
+    stored = _stored(setup, context, objects)
+    flushed = Flushed()
+    with retrieve_dma_contexts() as contexts:
+        _transfer(context, objects, H2D)
+        contexts.flush(DMAFlushResult.OK, flushed)
+    get_dma_context(context, TransferEngine.NVME_DMA).close()
+    assert flushed.outcomes == [DMAFlushResult.OK]
+    assert torch.equal(setup.kv[:6], stored)
+    released = [c[0] for c in setup.backend.calls if c[0].startswith("deregister")]
+    assert released.count("deregister_buffer") == 4
+
+
+def test_without_slot_streams_a_flush_reports_at_once(setup):
+    _start_slab(0)
+    context = setup.cache_context()
+    nvme = get_dma_context(context, TransferEngine.NVME_DMA)
+    outcomes: list[DMAFlushResult] = []
+    with retrieve_dma_contexts() as contexts:
+        contexts.get(TransferEngine.NVME_DMA, lambda: nvme)
+        contexts.flush(DMAFlushResult.OK, outcomes.append)
+    assert outcomes == [DMAFlushResult.OK]
