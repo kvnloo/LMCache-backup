@@ -72,9 +72,13 @@ model name is suffixed `##query`):
    handles (`RingMapping`).
 
 During `connect()`, the SDK reads the configured client key once and uses it for
-gRPC and both HTTP requests. The HTTP requests carry the key as a Bearer token.
-If either metadata request fails, the SDK propagates the error without opening
+gRPC and all HTTP metadata requests, including ring refreshes. HTTP requests
+carry the key as a Bearer token. If either initial metadata request fails, the SDK propagates the error without opening
 a gRPC channel. Request URL validation therefore follows the HTTP requests.
+
+An explicit `engine_id` selects one registration group for both layout and Q ring.
+Without it, the SDK prefers legacy and only falls back to a single scoped group.
+A replacement ring must belong to the original group and have the same transfer layout.
 
 ## Flows
 
