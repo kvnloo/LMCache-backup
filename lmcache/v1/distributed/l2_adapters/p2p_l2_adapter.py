@@ -1065,6 +1065,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # may still be running); held pinned so L1 does not free/reuse them.
         self._quarantined_objects: list[MemoryObj] = []
         self._quarantined_bytes: int = 0
+        # Per key, how many peer read-lock unlocks to withhold because a
+        # timed-out or undrained RDMA read may still be accessing peer memory.
+        self._withheld_unlocks: dict[ObjectKey, int] = {}
         # Stores in flight to the peer. With writes enabled this, the store
         # task-id counter and the completed stores are shared between the
         # store loop thread and the request client's receive thread.
@@ -1095,10 +1098,25 @@ class P2PL2Adapter(PeerL2AdapterBase):
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Release peer reservations and discard their cached transfer addresses.
 
+        Keys whose RDMA read may still be in flight are not unlocked on the
+        peer: one unlock per key of a timed-out, undrained or aborted load is
+        withheld, and the peer's read-lock TTL returns those locks, so a lock
+        is held longer instead of peer memory being freed under an active DMA.
+
         Args:
             keys: Object keys to unlock. Empty input is a no-op.
         """
-        super().submit_unlock(keys)
+        to_unlock: list[ObjectKey] = []
+        for key in keys:
+            withheld = self._withheld_unlocks.get(key, 0)
+            if withheld > 0:
+                if withheld == 1:
+                    del self._withheld_unlocks[key]
+                else:
+                    self._withheld_unlocks[key] = withheld - 1
+            else:
+                to_unlock.append(key)
+        super().submit_unlock(to_unlock)
         for key in keys:
             others = self._locked_lookups.pop(key, 1) - 1
             if others > 0:
@@ -1251,6 +1269,34 @@ class P2PL2Adapter(PeerL2AdapterBase):
         )
         return task_id
 
+    def abort_load_task(self, task_id: L2TaskId) -> None:
+        """Drop a load whose request was aborted.
+
+        A load that already finished, failed or timed out is consumed as
+        :meth:`query_load_result` would, so only its undrained or timed-out
+        buffers stay pinned. Otherwise the RDMA read may still run: its
+        destination buffers are quarantined and one peer unlock per key it
+        reads is withheld.
+
+        Args:
+            task_id: The id ``submit_load_task`` returned.
+        """
+        task = self._load_tasks.get(task_id)
+        if task is None:
+            return
+        try:
+            # A finished transfer reports its result once; query it once.
+            if self.query_load_result(task_id) is not None:
+                return
+        except Exception:
+            # Must not raise (the caller is cleaning up an aborted request):
+            # an unreadable status is treated as a read still running.
+            logger.exception("P2P load task %d has no usable status", task_id)
+        if self._load_tasks.pop(task_id, None) is None:
+            return
+        self._quarantine_objects(task_id, task.objects, "was aborted")
+        self._withhold_unlocks(task.keys)
+
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         task = self._load_tasks.get(task_id)
         if task is None:
@@ -1260,6 +1306,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             return Bitmap(len(task.keys))
         if time.monotonic() > task.deadline:
             self._quarantine_objects(task_id, task.objects, "timed out")
+            self._withhold_unlocks(task.keys)
             del self._load_tasks[task_id]
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
@@ -1270,12 +1317,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         undrained_mask = getattr(result, "undrained_mask", None)
         if isinstance(undrained_mask, (list, tuple)) and undrained_mask:
-            undrained = [
-                obj
-                for obj, is_undrained in zip(task.objects, undrained_mask, strict=True)
-                if is_undrained
-            ]
-            self._quarantine_objects(task_id, undrained, "left DMA undrained")
+            undrained_objects: list[MemoryObj] = []
+            undrained_keys: list[ObjectKey] = []
+            for key, obj, is_undrained in zip(
+                task.keys, task.objects, undrained_mask, strict=True
+            ):
+                if is_undrained:
+                    undrained_objects.append(obj)
+                    undrained_keys.append(key)
+            self._quarantine_objects(task_id, undrained_objects, "left DMA undrained")
+            self._withhold_unlocks(undrained_keys)
 
         bitmap = Bitmap(len(task.keys))
         for i, succeeded in enumerate(result.succeeded_mask):
@@ -1524,6 +1575,15 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 self._remote_addresses[key] = addr
                 self._locked_lookups[key] = self._locked_lookups.get(key, 0) + 1
         return bitmap
+
+    def _withhold_unlocks(self, keys: Iterable[ObjectKey]) -> None:
+        """Withhold one peer unlock per key while an RDMA read may be in flight.
+
+        The peer's read-lock TTL returns these locks later, holding the lock
+        longer instead of letting the peer free source memory under a DMA.
+        """
+        for key in keys:
+            self._withheld_unlocks[key] = self._withheld_unlocks.get(key, 0) + 1
 
 
 # Self-register config type and adapter factory
