@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING
+from typing import Protocol
 import hashlib
 import math
 import mmap
@@ -23,9 +23,23 @@ from lmcache.integration.vllm.experimental.prefix_policy import (
 )
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 
-if TYPE_CHECKING:
-    # First Party
-    from lmcache.sdk.context import LMCacheSDKContext
+
+class _DenseReader(Protocol):
+    """Read-only operations required to fork a complete dense prefix."""
+
+    @property
+    def kind(self) -> LMCacheSDKCacheKind: ...
+
+    @property
+    def chunk_size(self) -> int: ...
+
+    def retrieve(
+        self,
+        tokens: Sequence[int],
+        cache_salt: str,
+        *,
+        request_configs: dict[str, object],
+    ) -> tuple[torch.Tensor, object | None] | None: ...
 
 
 @dataclass(frozen=True)
@@ -137,7 +151,7 @@ def copy_selected_pages(
 
 def retrieve_private_kv(
     report: PIAReport,
-    reader: "LMCacheSDKContext",
+    reader: _DenseReader,
     tokens: Sequence[int],
     cache_salt: str,
     configs: Mapping[str, object],
