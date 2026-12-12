@@ -16,6 +16,8 @@ after the reader that requested them has finished.
 # Standard
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import hashlib
+import os
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -92,6 +94,79 @@ def _plan_tier(
         plan[index] = local
         remaining = remaining - local
     return plan, remaining
+
+
+def _spread_rank(salt: bytes, request_key: ObjectKey, index: int) -> bytes:
+    """Rendezvous-hash rank of L2 adapter ``index`` for one request."""
+    return hashlib.blake2b(
+        salt + request_key.chunk_hash + index.to_bytes(8, "little"), digest_size=8
+    ).digest()
+
+
+def _plan_l2_tier(
+    needed: Bitmap2D,
+    locked_keys: MapState,
+    l2_adapter_descs: dict[int, L2AdapterDescriptor],
+    request_key: ObjectKey,
+    salt: bytes,
+) -> MapState:
+    """Assign still-needed cells to L2 adapters, lowest index first, except
+    within a run of interchangeable adapters.
+
+    A run is a maximal sequence of consecutive indices whose configs are of
+    one type and set ``interchangeable``; it never crosses another adapter,
+    so configured priorities between adapters hold. Within a run, if some
+    adapters hold every cell still needed, the one ranked first by a
+    rendezvous hash of ``salt``, ``request_key`` and the adapter index serves
+    them all, so one copy is read whole and each of its holders is equally
+    likely to serve it across requests whatever subset holds it. Otherwise
+    the run keeps index order: hashing partial copies could split a read
+    over more adapters.
+
+    Args:
+        needed: The cells not yet planned.
+        locked_keys: Index -> grid of the cells locked there.
+        l2_adapter_descs: Descriptor of every L2 adapter.
+        request_key: The key that identifies the request.
+        salt: Per-policy bytes mixed into the hash.
+
+    Returns:
+        The per-index plan.
+    """
+    runs: list[list[int]] = []
+    run_type: type | None = None
+    for index in sorted(l2_adapter_descs):
+        config = l2_adapter_descs[index].config
+        kind = type(config) if config.interchangeable else None
+        if kind is not None and kind is run_type:
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+        run_type = kind
+
+    plan = MapState()
+    remaining = needed
+    for run in runs:
+        if remaining.popcount() == 0:
+            break
+        holders = [index for index in run if index in locked_keys]
+        if len(holders) > 1:
+            # A copy with fewer locked cells than still needed cannot be full.
+            need = remaining.popcount()
+            full = [
+                index
+                for index in holders
+                if locked_keys[index].popcount() >= need
+                and (remaining - locked_keys[index]).popcount() == 0
+            ]
+            if len(full) > 1:
+                holders = [min(full, key=lambda i: _spread_rank(salt, request_key, i))]
+            elif full:
+                holders = full
+        run_plan, remaining = _plan_tier(remaining, locked_keys, holders)
+        for index, grid in run_plan.items():
+            plan[index] = grid
+    return plan
 
 
 @dataclass(frozen=True)
@@ -198,9 +273,26 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
     """Serve every needed cell from the lowest-indexed tier that holds it.
 
     L1 managers are considered before L2 adapters, and within a tier lower
-    indices win. Everything loaded from L2 is retained in L1, like keys kept
-    by the default store policy.
+    indices win. The exception is a run of consecutive L2 adapters of one
+    config type marked ``interchangeable`` (discovered P2P peers): within the
+    run, one holder of every cell still needed is picked by a hash of the
+    request, so across requests with different last
+    chunks a copy held by several of them is read from all of them rather
+    than always from the lowest index. Everything loaded from L2 is
+    retained in L1, like keys kept by the default store policy.
     """
+
+    def __init__(self, spread_salt: bytes | None = None) -> None:
+        """Create the policy.
+
+        Args:
+            spread_salt: Bytes mixed into the ranking of interchangeable L2
+                adapters. ``None`` draws random bytes, so each server ranks
+                independently: servers reading the same request pick their
+                holders independently, which spreads them but does not
+                guarantee that they differ.
+        """
+        self._spread_salt = os.urandom(16) if spread_salt is None else spread_salt
 
     def plan_load(
         self,
@@ -211,7 +303,9 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
         l2_adapter_descs: dict[int, L2AdapterDescriptor],
         fetching_policy: FetchingPolicy,
     ) -> PrefetchPlan:
-        """Plan the needed cells, L1 first, then L2, lowest index first.
+        """Plan the needed cells, L1 first, then L2, lowest index first
+        (within a run of interchangeable L2 adapters, a full copy is picked
+        by a per-request hash; partial copies keep index order).
 
         For ``prefix``, it will consider the sliding window. For ``full``
         and ``whole_chunk``, it will require all sliding windows being negative
@@ -278,7 +372,15 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
             needed = Bitmap2D(retain) & found
 
         l1_plan, needed = _plan_tier(needed, l1_locked_keys, sorted(l1_manager_descs))
-        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, sorted(l2_adapter_descs))
+        if needed.popcount() == 0:
+            return PrefetchPlan(l1_planned_keys=l1_plan, l2_planned_keys=MapState())
+        l2_plan = _plan_l2_tier(
+            needed,
+            l2_locked_keys,
+            l2_adapter_descs,
+            key_groups[0].keys[-1],
+            self._spread_salt,
+        )
         return PrefetchPlan(l1_planned_keys=l1_plan, l2_planned_keys=l2_plan)
 
     def plan_l1_retention(
