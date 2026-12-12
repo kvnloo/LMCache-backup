@@ -121,6 +121,24 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def abandon(self, task_id: int) -> None:
+        """Give up on a read or write that has not been reported finished.
+
+        The caller will not query the task again. An implementation that
+        tracks the transfer releases it once it ends; until then the
+        transfer may still write its destination buffers, so the caller must
+        keep them from reuse. The default does nothing: the task stays until
+        ``close``.
+
+        Args:
+            task_id: The task id returned by ``submit_read`` or
+                ``submit_write``.
+
+        Raises:
+            KeyError: ``task_id`` is unknown or was already reported finished.
+        """
+        return None
+
     def cancel(self, task_id: int) -> bool:
         """Try to stop a submitted read or write that has not been reported
         finished.

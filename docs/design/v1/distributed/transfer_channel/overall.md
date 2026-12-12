@@ -207,6 +207,36 @@ points:
   url or a blocked port therefore raises a clear `TimeoutError` instead of
   hanging forever. The server's `_serve_loop` polls with a 1 s timeout so it can
   observe shutdown.
+- **Transfer lanes (opt-in).** By default all transfers to a peer go through
+  one UCX worker and its endpoint to that peer. Work posted on one endpoint is
+  largely served in order, so a short read posted after a long one can wait
+  for it, and long reads overlap less than on separate endpoints. With `transfer_lanes = N > 1` (`--p2p-transfer-lanes`),
+  the context creates the UCX backend with `num_workers=N` and posts every
+  transfer from one of N single-thread executors (`TransferLanes`). The UCX
+  backend binds each posting thread to a worker in round-robin order
+  (`getSharedWorkerId`), and only these threads post, so each lane keeps its
+  own worker. A transfer goes to the lane with the fewest bytes in flight
+  (its logical size, before alignment); the bytes count until a query
+  reports the task finished, it is cancelled, or its client closes. A caller
+  that gives up on a transfer hands it over with `abandon(task_id)` (the P2P
+  adapter does so for loads and stores that time out); the context then
+  checks it before posting each new transfer and releases it, and stops
+  counting its bytes, once it has ended, so ended transfers never steer the
+  choice of lane. The binding of posting
+  threads to workers is UCX backend behaviour, checked with nixl 1.5.2.
+  No size threshold is needed: a lane busy with a long transfer carries many
+  bytes, so the next transfer goes elsewhere. Reads and writes are routed the
+  same way. The agent uses `NIXL_THREAD_SYNC_RW` in this mode, because
+  completions are polled from the caller's thread while the lanes post. The
+  NIXL Python API has no per-transfer worker argument (the UCX backend reads
+  `worker_id` only from the C++ option arguments), which is why the lanes are
+  threads. Posting goes through a thread hop; completion polling is unchanged.
+
+  ```text
+  caller ── submit_read(512 MB) ─▶ lane 0 (512 MB in flight) ─▶ UCX worker 0 ─▶ QP 0
+         ├─ submit_read(256 MB) ─▶ lane 1 (256 MB in flight) ─▶ UCX worker 1 ─▶ QP 1
+         └─ submit_read(16 MB)  ─▶ lane 2 (idle → 16 MB)     ─▶ UCX worker 2 ─▶ QP 2
+  ```
 
 ## Extending: add a new transfer channel implementation
 
