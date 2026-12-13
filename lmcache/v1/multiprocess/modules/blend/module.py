@@ -10,7 +10,7 @@ import time
 import weakref
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import ENGINE_LAYOUT_ROUTING, IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.mp_coordinator.blend_client import BlendCoordinatorClient
@@ -109,6 +109,7 @@ class BlendModule(
             match_concurrency=coordinator_config.blend_match_concurrency,
         )
         transfer_module = build_ctx.require(LMCacheDrivenTransferModule)
+        build_ctx.add_experimental(ENGINE_LAYOUT_ROUTING)
         return cls(
             build_ctx.engine_context,
             transfer_module,
@@ -242,7 +243,9 @@ class BlendModule(
         return _handshake_response(client_version)
 
     def report_status(self) -> dict:
-        cache_contexts = self._transfer_module.context_entries_snapshot()
+        cache_contexts = self._transfer_module.context_entries_snapshot(
+            include_scoped=True
+        )
 
         def _meta(iid: int) -> "tuple[str, int] | None":
             entry = cache_contexts.get(iid)
@@ -308,7 +311,9 @@ class BlendModule(
             return
         keys = [key for hash_keys in stash["per_hash"].values() for key in hash_keys]
         # No retrieve consumed anything, so the full reservation is still held.
-        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"))
+        finish_lookup_read(
+            self._ctx, stash["key"], keys, stash.get("l1_owners"), stash.get("shards")
+        )
         logger.info(
             "Released %d unretrieved read lock(s) for ended request %s",
             len(keys),
