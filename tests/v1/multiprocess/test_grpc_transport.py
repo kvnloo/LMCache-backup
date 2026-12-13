@@ -257,7 +257,7 @@ def grpc_client(
 
         @request_handler(HandlerType.BLOCKING)
         def cb_unified_lookup(
-            self, key: IPCCacheServerKey, tp_size: int
+            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
         ) -> CBUnifiedLookupResult | None:
             assert key.model_name == "model"
             assert tp_size == 2

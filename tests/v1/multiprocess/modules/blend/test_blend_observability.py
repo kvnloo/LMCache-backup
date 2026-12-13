@@ -208,7 +208,9 @@ class TestPrefixLegNoGpuContext:
             return_value=(
                 _classify_cb_read_groups(1, ()),
                 {0: MagicMock()},
-                AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2),
+                MagicMock(
+                    attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
+                ),
             )
         )
         eng._ctx = MagicMock()
@@ -448,7 +450,7 @@ class TestLookupOnlyRequestEnds:
         eng = self._engine_with_finished_job(rid, job)
         eng._non_overlapping_after_prefix = BlendModule._non_overlapping_after_prefix
         handle = MagicMock(total_requested_keys=0)
-        eng._sparse_prefetch_submit.return_value = (handle, {}, {})
+        eng._sparse_prefetch_submit.return_value = (handle, {}, {}, None)
         eng._ctx.storage_manager.query_prefetch_status.return_value = None
 
         assert _bind(eng, "cb_unified_lookup")(self._key(rid, 5), 2) is None
