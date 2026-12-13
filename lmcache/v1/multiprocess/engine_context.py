@@ -2,7 +2,9 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TypedDict
 import threading
 
@@ -14,9 +16,11 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     UNFULL_CHUNK_ATTRIBUTE,
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
+    ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
@@ -55,6 +59,9 @@ class LayoutDescEntry:
     shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
+
+
+PrefetchLayout = tuple[TokenHasher, Callable[[list[bytes]], list[GroupedObjectKeys]]]
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -335,6 +342,30 @@ class LayoutDescRegistry:
         """
         entry = self.get_registration(model_name, world_size, engine_id)
         return entry.layout_desc if entry else None
+
+    def resolve_prefetch_layout(
+        self, key: IPCCacheServerKey, engine_id: str | None = None
+    ) -> PrefetchLayout | None:
+        """Bind one registry snapshot to both hashing and object resolution."""
+        model, size = key.model_name, key.world_size
+        with self._lock:
+            entry = self._find_entry(model, size, engine_id)
+            if entry is None:
+                if engine_id is None and self._matches(model, size):
+                    raise InvalidRequestError(
+                        "Multiple engine layouts match; specify engine_id"
+                    )
+                return None
+            if not entry.group_layout_descs:
+                return None
+            return entry.token_hasher, partial(
+                ipc_key_to_grouped_object_keys,
+                key,
+                object_group_ids=list(range(entry.attn_desc.num_object_groups)),
+                group_layout_descs=entry.group_layout_descs,
+                attn_desc=entry.attn_desc,
+                shard_replication_desc=entry.shard_replication_desc,
+            )
 
     def get_chunk_size(
         self, model_name: str, world_size: int, engine_id: str | None = None
