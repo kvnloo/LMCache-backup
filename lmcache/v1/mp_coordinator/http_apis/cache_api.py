@@ -143,13 +143,16 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
     sub-chunk sequence and answering noop.
     """
     if body.keys:
-        return {"keys": [asdict(key) for key in body.keys]}
-    forwarded: dict[str, Any] = {
-        "model_name": body.model_name,
-        "world_size": body.world_size,
-        "token_ids": body.token_ids,
-        "cache_salt": body.cache_salt,
-    }
-    if body.tags:
-        forwarded["tags"] = dict(body.tags)
+        forwarded: dict[str, Any] = {"keys": [asdict(key) for key in body.keys]}
+    else:
+        forwarded = {
+            "model_name": body.model_name,
+            "world_size": body.world_size,
+            "token_ids": body.token_ids,
+            "cache_salt": body.cache_salt,
+        }
+        if body.tags:
+            forwarded["tags"] = dict(body.tags)
+    if body.engine_id is not None:
+        forwarded["engine_id"] = body.engine_id
     return forwarded

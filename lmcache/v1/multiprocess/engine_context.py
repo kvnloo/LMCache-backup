@@ -2,8 +2,10 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TypedDict
 import threading
 
@@ -12,15 +14,18 @@ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDe
 from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     get_engine_id,
+    with_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     UNFULL_CHUNK_ATTRIBUTE,
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
+    ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
@@ -65,6 +70,9 @@ class _LayoutDescEntry:
         if self.group_layout_descs:
             return tuple(sorted(self.group_layout_descs)), self.shard_replication_desc
         return None
+
+
+PrefetchLayout = tuple[TokenHasher, Callable[[list[bytes]], list[GroupedObjectKeys]]]
 
 
 def layout_registry_key(key: IPCCacheServerKey) -> tuple[str, int, str | None]:
@@ -370,6 +378,33 @@ class LayoutDescRegistry:
             ):
                 return matches[0]
         return None
+
+    def resolve_prefetch_layout(self, key: IPCCacheServerKey) -> PrefetchLayout | None:
+        """Bind one registry snapshot to both hashing and object resolution."""
+        model, size, requested_id = layout_registry_key(key)
+        with self._lock:
+            match = self._resolve_entry(model, size, requested_id)
+            if match is None:
+                if requested_id is None and self._matching_entries((model, size)):
+                    raise InvalidRequestError(
+                        "Multiple engine layouts match; specify engine_id"
+                    )
+                return None
+            engine_id, entry = match
+            if not entry.group_layout_descs:
+                return None
+            if engine_id != requested_id:
+                key = replace(
+                    key, request_configs=with_engine_id(key.request_configs, engine_id)
+                )
+            return entry.token_hasher, partial(
+                ipc_key_to_grouped_object_keys,
+                key,
+                object_group_ids=list(range(entry.attn_desc.num_object_groups)),
+                group_layout_descs=entry.group_layout_descs,
+                attn_desc=entry.attn_desc,
+                shard_replication_desc=entry.shard_replication_desc,
+            )
 
     def get_chunk_size(
         self, model_name: str, world_size: int, engine_id: str | None = None
