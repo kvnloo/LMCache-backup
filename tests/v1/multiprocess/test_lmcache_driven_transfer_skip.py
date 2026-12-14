@@ -272,6 +272,40 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
     ]
 
 
+def _store_keys_events() -> list[tuple[str, list]]:
+    """``(session_id, keys)`` of each MP_STORE_KEYS event built.
+
+    ``_make_module`` replaces the module's ``Event`` with a mock, so the
+    events are read from its calls.
+    """
+    return [
+        (built.kwargs["session_id"], built.kwargs["metadata"]["keys"])
+        for built in cast(MagicMock, mod.Event).call_args_list
+        if built.kwargs.get("event_type") == EventType.MP_STORE_KEYS
+    ]
+
+
+@pytest.mark.parametrize("subscribed", [True, False])
+def test_store_publishes_the_keys_it_committed_when_subscribed(
+    monkeypatch: pytest.MonkeyPatch, subscribed: bool
+) -> None:
+    """MP_STORE_KEYS links the request to the keys its store committed."""
+    module, _context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
+    bus = module.context.event_bus
+    bus.has_subscribers.side_effect = lambda event_type: (
+        subscribed and event_type == EventType.MP_STORE_KEYS
+    )
+    _handle, ok = module.store(
+        SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+        1,
+        [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+        b"producer",
+    )
+    assert ok
+    expected = [("req", ["g0c0", "g0c1", "g1c1"])] if subscribed else []
+    assert _store_keys_events() == expected
+
+
 def test_store_skip_chunks_drops_caller_masked_chunks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

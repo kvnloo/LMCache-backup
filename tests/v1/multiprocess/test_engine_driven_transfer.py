@@ -1864,17 +1864,21 @@ def test_server_publishes_transfer_events(
         assert module.commit_store(key, 2, b"" if use_shm else encode_tensors(tensors))
         assert module.prepare_retrieve(key, 2).success
         assert module.commit_retrieve(key, 2)
+    # The patched event bus reports subscribers for every event type.
     assert [event.event_type for event in events] == [
         EventType.MP_STORE_SUBMITTED,
         EventType.MP_STORE_START,
+        EventType.MP_STORE_KEYS,
         EventType.MP_STORE_END,
         EventType.MP_RETRIEVE_SUBMITTED,
         EventType.MP_RETRIEVE_START,
         EventType.MP_RETRIEVE_END,
     ]
+    assert events[2].session_id == key.request_id
+    assert sorted(events[2].metadata["keys"]) == keys
     for start, end, count_name in (
-        (events[1], events[2], "stored_count"),
-        (events[4], events[5], "retrieved_count"),
+        (events[1], events[3], "stored_count"),
+        (events[5], events[6], "retrieved_count"),
     ):
         assert start.session_id == end.session_id == key.request_id
         assert start.metadata["transfer_key"] == end.metadata["transfer_key"]
@@ -1883,7 +1887,7 @@ def test_server_publishes_transfer_events(
         assert end.metadata["num_tokens"] == 32
         assert end.metadata["engine_id"] == 2
         assert end.metadata["device"] == "cpu"
-    assert events[1].metadata["transfer_key"] != events[4].metadata["transfer_key"]
+    assert events[1].metadata["transfer_key"] != events[5].metadata["transfer_key"]
 
 
 def test_server_pages_inline_store_and_retrieve(
@@ -1943,16 +1947,20 @@ def test_server_pages_inline_store_and_retrieve(
         )
     ]
     assert all(torch.equal(a, b) for a, b in zip(retrieved, tensors, strict=True))
+    # One mp.store.keys per committed page (the patched bus has subscribers).
     assert [event.event_type for event in events] == [
         EventType.MP_STORE_SUBMITTED,
         EventType.MP_STORE_START,
+        EventType.MP_STORE_KEYS,
+        EventType.MP_STORE_KEYS,
         EventType.MP_STORE_END,
         EventType.MP_RETRIEVE_SUBMITTED,
         EventType.MP_RETRIEVE_START,
         EventType.MP_RETRIEVE_END,
     ]
-    assert events[2].metadata["stored_count"] == 3
-    assert events[5].metadata["retrieved_count"] == 3
+    assert [e.metadata["keys"] for e in events[2:4]] == [keys[:2], keys[2:]]
+    assert events[4].metadata["stored_count"] == 3
+    assert events[7].metadata["retrieved_count"] == 3
     with pytest.raises(ValueError, match="outside"):
         module.commit_store(key, 2, b"", 2, 5)
 

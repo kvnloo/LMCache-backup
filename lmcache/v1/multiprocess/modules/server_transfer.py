@@ -46,6 +46,10 @@ def _dtype_to_name(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
 
+StoreCommittedCallback = Callable[[IPCCacheServerKey, list[ObjectKey]], None]
+"""Receives a store's key and the object keys it committed to L1."""
+
+
 def create_transfer_strategy(
     storage_manager: "StorageManager",
     *,
@@ -56,6 +60,7 @@ def create_transfer_strategy(
     pending_reads: dict[TransferKey, list[ObjectKey]],
     pending_lock: LockType,
     transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
+    on_store_committed: StoreCommittedCallback | None = None,
 ) -> "TransferStrategy":
     """Create the non-GPU transfer strategy for a registered context.
 
@@ -69,6 +74,8 @@ def create_transfer_strategy(
         pending_lock: Lock guarding shared pending SHM reservation state.
         transfer_key_factory: Factory for `(instance_id, key, tags)` lookup keys
             used in the pending SHM reservation maps.
+        on_store_committed: Called with a store's key and the object keys it
+            committed to L1.
 
     Returns:
         ``ShmTransferStrategy`` when SHM is configured with a non-empty pool name and
@@ -83,12 +90,15 @@ def create_transfer_strategy(
             pending_lock=pending_lock,
             transfer_key_factory=transfer_key_factory,
             fallback_strategy=InlineTransferStrategy(
-                storage_manager, read_owner_resolver
+                storage_manager, read_owner_resolver, on_store_committed
             ),
+            on_store_committed=on_store_committed,
         )
 
     logger.info("Using safe inline engine-driven transfer strategy")
-    return InlineTransferStrategy(storage_manager, read_owner_resolver)
+    return InlineTransferStrategy(
+        storage_manager, read_owner_resolver, on_store_committed
+    )
 
 
 class TransferStrategy(abc.ABC):
@@ -217,14 +227,18 @@ class InlineTransferStrategy(TransferStrategy):
         self,
         storage_manager: "StorageManager",
         read_owner_resolver: Callable[[str], dict[ObjectKey, int] | None] | None = None,
+        on_store_committed: StoreCommittedCallback | None = None,
     ) -> None:
         """Initialize the safe inline transfer strategy.
 
         Args:
             storage_manager: Storage manager used for reserve/read/finish calls.
+            on_store_committed: Called with a store's key and the object keys
+                it committed to L1.
         """
         self._storage_manager = storage_manager
         self._read_owner_resolver = read_owner_resolver
+        self._on_store_committed = on_store_committed
 
     def prepare_store(
         self,
@@ -247,6 +261,7 @@ class InlineTransferStrategy(TransferStrategy):
 
     def _write_chunks(
         self,
+        key: IPCCacheServerKey,
         instance_id: int,
         obj_keys: list[ObjectKey],
         chunks: list[torch.Tensor],
@@ -304,6 +319,8 @@ class InlineTransferStrategy(TransferStrategy):
                     written_keys,
                     l1_owners=l1_owners_of({k: reserved_dict[k] for k in written_keys}),
                 )
+                if self._on_store_committed is not None:
+                    self._on_store_committed(key, written_keys)
             # Release reservations that were never written so their write
             # locks don't wedge later operations on the same keys, then drop
             # the unwritten objects so they can never surface as cache hits.
@@ -389,7 +406,11 @@ class InlineTransferStrategy(TransferStrategy):
             ):
                 ok = (
                     self._write_chunks(
-                        instance_id, [g_keys[i] for i in g_indices], g_chunks, g_layout
+                        key,
+                        instance_id,
+                        [g_keys[i] for i in g_indices],
+                        g_chunks,
+                        g_layout,
                     )
                     and ok
                 )
@@ -404,7 +425,9 @@ class InlineTransferStrategy(TransferStrategy):
             expected_dtype=context.layout_desc.dtypes[0],
             expected_count=len(obj_keys),
         )
-        return self._write_chunks(instance_id, obj_keys, chunks, context.layout_desc)
+        return self._write_chunks(
+            key, instance_id, obj_keys, chunks, context.layout_desc
+        )
 
     def prepare_retrieve(
         self,
@@ -509,6 +532,7 @@ class ShmTransferStrategy(TransferStrategy):
         pending_lock: LockType,
         transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
         fallback_strategy: InlineTransferStrategy,
+        on_store_committed: StoreCommittedCallback | None = None,
     ) -> None:
         """Initialize SHM transfer strategy.
 
@@ -520,6 +544,8 @@ class ShmTransferStrategy(TransferStrategy):
             transfer_key_factory: Factory for `(instance_id, key, tags)` transfers.
             fallback_strategy: Safe inline fallback for non-empty ``cpu_data``
                 payloads.
+            on_store_committed: Called with a store's key and the object keys
+                it committed to L1.
         """
         self._storage_manager = storage_manager
         self._pending_writes = pending_writes
@@ -527,6 +553,7 @@ class ShmTransferStrategy(TransferStrategy):
         self._pending_lock = pending_lock
         self._transfer_key_factory = transfer_key_factory
         self._fallback_strategy = fallback_strategy
+        self._on_store_committed = on_store_committed
 
     def prepare_store(
         self,
@@ -652,6 +679,8 @@ class ShmTransferStrategy(TransferStrategy):
             return False
         if pending:
             self._storage_manager.finish_write(list(pending.keys()), l1_owners=pending)
+            if self._on_store_committed is not None:
+                self._on_store_committed(key, list(pending))
         return True
 
     def prepare_retrieve(

@@ -69,6 +69,9 @@ class EventType(Enum):
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"
     MP_STORE_END = "mp.store.end"
+    # The ObjectKeys one store committed to L1; ``session_id`` is the request
+    # id. Published only when subscribed. Metadata: ``keys``.
+    MP_STORE_KEYS = "mp.store.keys"
     # Gather/DMA phase timings popped from the native plan executor by
     # TransferPhaseSampler on MP_*_END. Metadata: ``samples`` (list[tuple])
     # and ``ended_transfer_key`` (str, the ending transfer's key -- its

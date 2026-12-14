@@ -333,6 +333,19 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         self._ctx.layout_desc_registry.unregister(entry.model_name, entry.world_size)
 
+    def _publish_store_keys(
+        self, key: IPCCacheServerKey, obj_keys: list[ObjectKey]
+    ) -> None:
+        """Publish MP_STORE_KEYS for the object keys a store committed."""
+        if self._ctx.event_bus.has_subscribers(EventType.MP_STORE_KEYS):
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_STORE_KEYS,
+                    session_id=key.request_id,
+                    metadata={"keys": obj_keys},
+                )
+            )
+
     @staticmethod
     def _make_transfer_key(key: IPCCacheServerKey, instance_id: int) -> TransferKey:
         return (instance_id, key, tuple(get_request_tags(key.request_configs).items()))
@@ -547,6 +560,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             pending_reads=self._pending_shm_reads,
             pending_lock=self._pending_shm_lock,
             transfer_key_factory=self._make_transfer_key,
+            on_store_committed=self._publish_store_keys,
         )
         with self._lock:
             self._engine_driven_contexts[payload.instance_id] = entry

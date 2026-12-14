@@ -358,6 +358,39 @@ Example:
 
    lmcache server        --hash-algorithm blake3        --kv-event-log-size 0
 
+Cache Event Log
+---------------
+
+Source: ``lmcache/v1/mp_observability/subscribers/logging/cache_event_log.py``
+
+Appends key-level cache events to a JSONL file for offline analysis of cache
+behaviour, such as chunk lifetimes, reuse and L2 write volume: lookups and the
+chunk hashes they asked for, the keys each request stored (``mp.store.keys``),
+and L1 and L2 puts, hits and removals. One line
+per event: ``{"ts": <s>, "ev": <event type>, "req": <request id>, "data":
+{...}}``; ObjectKeys are written as
+``0x<chunk_hash>/<kv_rank>/<object_group_id>``, whose hash prefix matches the
+lookup hash log. Token ids are not written. Events the EventBus drops (queue
+full) leave an ``event_bus.dropped`` line with their count. This log is
+separate from the KV-event channel (``--kv-event-log-size``). Disabled by
+default. These arguments are part of the Observability group.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 15 55
+
+   * - Argument
+     - Default
+     - Description
+   * - ``--cache-event-log-path``
+     - ``""`` (disabled)
+     - JSONL file to append events to.
+   * - ``--cache-event-log-events``
+     - see description
+     - Comma-separated event types to record. The default is
+       ``DEFAULT_CACHE_EVENT_LOG_EVENTS`` in the source above: lookups,
+       stores, L1 and L2 puts, hits and removals.
+
 HTTP Frontend
 -------------
 

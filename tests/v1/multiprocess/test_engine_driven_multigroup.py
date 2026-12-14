@@ -148,7 +148,9 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
                 tuple(get_request_tags(key.request_configs).items()),
             ),
             fallback_strategy=InlineTransferStrategy(sm),
+            on_store_committed=lambda key, keys: committed.append((key, keys)),
         )
+        committed: list = []
         metadata = _group_metadata()
         key = IPCCacheServerKey.from_token_ids(
             "m", 1, 0, [1] * 16, start=0, end=16, request_id="req-mg"
@@ -185,6 +187,10 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
             )
             is True
         )
+        # The commit reports every key it committed, for the request's key.
+        assert [(k, sorted(ks, key=str)) for k, ks in committed] == [
+            (key, sorted(group_keys[0] + group_keys[1], key=str))
+        ]
 
         # prepare_retrieve reads already read-locked objects (unsafe_read); in
         # production the connector's lookup reserve-reads the matching keys
@@ -560,9 +566,11 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
     owners = {_obj_key(1, 0): 0, _obj_key(1, 1): 1}
+    committed: list = []
     strategy = InlineTransferStrategy(
         sm,  # type: ignore[arg-type]
         read_owner_resolver=lambda _request_id: owners,
+        on_store_committed=lambda key, keys: committed.append((key, keys)),
     )
     metadata = _group_metadata()
     key = IPCCacheServerKey.from_token_ids(
@@ -591,6 +599,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     )
     assert len(sm.finished_writes) == 4
     assert sm.finished_owners == {0, 1}
+    # One report per group, each with the keys that group committed.
+    assert committed == [(key, group_keys[0]), (key, group_keys[1])]
     assert torch.equal(sm.objs[_obj_key(2, 1)].tensor, payload[1][1])
 
     ret = strategy.prepare_retrieve(

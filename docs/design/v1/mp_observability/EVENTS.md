@@ -197,6 +197,7 @@ to correlate START/END pairs.
 |---|---|---|
 | `MP_STORE_START` | `device`, `engine_id`, `model_name`, `transfer_key` | `str`, `int`, `str`, `str` |
 | `MP_STORE_END` | `device`, `stored_count`, `engine_id`, `model_name`, `total_bytes`, `num_tokens`, `transfer_key` | `str`, `int`, `int`, `str`, `int`, `int`, `str` |
+| `MP_STORE_KEYS` | `keys` | `list[ObjectKey]` |
 | `MP_TRANSFER_PHASE_SAMPLES` | `samples`, `ended_transfer_key` | `list[tuple[int, int, int, float, int, str, float, float]]` — `(phase, direction, device_index, elapsed_ms, nbytes, session_id, start_time_s, end_time_s)` per finished executor section, plus the `transfer_key` (`str`) of the transfer whose END published this event -- its authoritative completion signal, present even when `samples` is empty; `phase` is a `TransferPhase` value (0 = kernel, 1 = staging), `direction` a `TransferDirection` value, the `session_id` slot carries the `transfer_key` of the store/retrieve operation (see `next_transfer_key`), `start_time_s`/`end_time_s` its bounds on the EventRecorder wall clock (empty / `0.0` only if the call's anchor event could not be recorded) |
 | `MP_RETRIEVE_START` | `device`, `engine_id`, `model_name`, `transfer_key` | `str`, `int`, `str`, `str` |
 | `MP_RETRIEVE_END` | `device`, `retrieved_count`, `engine_id`, `model_name`, `cache_salt`, `total_bytes`, `num_tokens`, `transfer_key` | `str`, `int`, `int`, `str`, `str`, `int`, `int`, `str` |
@@ -206,6 +207,15 @@ to correlate START/END pairs.
 | `MP_VLLM_BLOCK_ALLOCATION` | `instance_id`, `model_name`, `records` | `int`, `str`, `list[BlockAllocationRecord]` (each has `req_id: str`, `new_block_ids: list[int]`, `new_token_ids: list[int]`) |
 | `MP_VLLM_END_SESSION` | `request_id` | `str` |
 | `MP_REQUEST_SNAPSHOT` | `snapshot` | [`RequestSnapshot`](../../integration/vllm/request_snapshot.md) |
+
+### `MP_STORE_KEYS`
+
+Links a request to the ObjectKeys its store committed to L1: `session_id` is
+the request id. Published on the CPU, only when the event has subscribers,
+once per store and worker: by `LMCacheDrivenTransferModule.store` and
+`QStoreModule` before `finish_write` is enqueued, and by the engine-driven
+inline and SHM transfer strategies after `finish_write`. Keys already in L1
+(not reserved by this store) are not listed.
 
 ### `MP_TRANSFER_PHASE_SAMPLES`
 

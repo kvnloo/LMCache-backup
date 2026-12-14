@@ -783,6 +783,16 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 # Fail closed: commit the reserved objects only when every chunk
                 # copied successfully; otherwise the whole store is skipped.
                 stored_count = len(all_dict) if store_succeeded else 0
+                if stored_count and self._ctx.event_bus.has_subscribers(
+                    EventType.MP_STORE_KEYS
+                ):
+                    self._ctx.event_bus.publish(
+                        Event(
+                            event_type=EventType.MP_STORE_KEYS,
+                            session_id=key.request_id,
+                            metadata={"keys": list(all_dict)},
+                        )
+                    )
                 if stored_count:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,

@@ -18,7 +18,12 @@ if TYPE_CHECKING:
     from lmcache.v1.mp_observability.event_bus import EventBus
 
 # First Party
+from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.gc_monitor import GCMonitorConfig
+from lmcache.v1.mp_observability.subscribers.logging.cache_event_log import (
+    DEFAULT_CACHE_EVENT_LOG_EVENTS,
+    CacheEventLogConfig,
+)
 from lmcache.v1.mp_observability.subscribers.logging.lookup_hash import (
     LookupHashLogConfig,
 )
@@ -76,6 +81,10 @@ class ObservabilityConfig:
     lookup_hash_log: LookupHashLogConfig = field(default_factory=LookupHashLogConfig)
     """Configuration for lookup hash file logging.  Disabled by default
     (empty ``output_dir``)."""
+
+    cache_event_log: CacheEventLogConfig = field(default_factory=CacheEventLogConfig)
+    """Configuration for the key-level cache event JSONL log.  Disabled by
+    default (empty ``path``)."""
 
     gc_monitor: GCMonitorConfig = field(default_factory=GCMonitorConfig)
     """Configuration for CPython garbage-collection timing.  Disabled by
@@ -247,6 +256,26 @@ def add_observability_args(
         "Oldest files are deleted when this limit is exceeded. Default is 100.",
     )
 
+    kv_log_group = parser.add_argument_group(
+        "Cache Event Log",
+        "Key-level cache events (lookups, stores, L1/L2 puts, hits and "
+        "removals) as JSONL for offline analysis",
+    )
+    kv_log_group.add_argument(
+        "--cache-event-log-path",
+        type=str,
+        default="",
+        help="JSONL file to append cache events to. Empty string (default) "
+        "disables the log.",
+    )
+    kv_log_group.add_argument(
+        "--cache-event-log-events",
+        type=str,
+        default=",".join(e.value for e in DEFAULT_CACHE_EVENT_LOG_EVENTS),
+        help="Comma-separated event types to record. Default: lookups, "
+        "stores, L1 and L2 puts, hits and removals.",
+    )
+
     gc_group = parser.add_argument_group(
         "GC Monitoring",
         "Time CPython garbage collections so their pauses can be "
@@ -352,6 +381,16 @@ def parse_args_to_observability_config(
             rotation_max_size=args.lookup_hash_log_rotation_max_size,
             max_files=args.lookup_hash_log_max_files,
         ),
+        cache_event_log=CacheEventLogConfig(
+            path=getattr(args, "cache_event_log_path", ""),
+            events=_parse_event_types(
+                getattr(
+                    args,
+                    "cache_event_log_events",
+                    ",".join(e.value for e in DEFAULT_CACHE_EVENT_LOG_EVENTS),
+                )
+            ),
+        ),
         gc_monitor=GCMonitorConfig(
             enabled=args.enable_gc_monitor,
             min_pause_ms=args.gc_monitor_min_pause_ms,
@@ -387,6 +426,12 @@ def parse_args_to_observability_config(
     if config.extra_logging_interval <= 0:
         raise ValueError("--extra-logging-interval must be > 0.")
 
+    if config.cache_event_log.enabled and not config.enabled:
+        raise ValueError(
+            "--cache-event-log-path requires the observability EventBus; "
+            "remove --disable-observability."
+        )
+
     return config
 
 
@@ -406,6 +451,26 @@ def resolve_grpc_metrics_enabled(
     if grpc_metrics_enabled is not None:
         return grpc_metrics_enabled
     return transport == "grpc"
+
+
+def _parse_event_types(raw: str) -> tuple[EventType, ...]:
+    """Parse a comma-separated list of EventType values.
+
+    Args:
+        raw: e.g. ``"l2.keys.stored,l2.keys.deleted"``.
+
+    Returns:
+        The event types, in the given order.
+
+    Raises:
+        ValueError: If a name is not an EventType value.
+    """
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    known = {e.value: e for e in EventType}
+    unknown = [name for name in names if name not in known]
+    if unknown:
+        raise ValueError(f"Unknown event types {unknown}; known: {sorted(known)}")
+    return tuple(known[name] for name in names)
 
 
 def init_observability(
@@ -565,6 +630,16 @@ def init_observability(
         )
 
         bus.register_subscriber(LookupHashLoggingSubscriber(obs_config.lookup_hash_log))
+
+    # Cache event log (independent of the logging_enabled flag — it has its own
+    # enable gate via path).
+    if obs_config.cache_event_log.enabled:
+        # First Party
+        from lmcache.v1.mp_observability.subscribers.logging.cache_event_log import (
+            CacheEventLogSubscriber,
+        )
+
+        bus.register_subscriber(CacheEventLogSubscriber(obs_config.cache_event_log))
 
     # Extra-stats logging (independent of the logging_enabled flag — it has
     # its own enable gate).

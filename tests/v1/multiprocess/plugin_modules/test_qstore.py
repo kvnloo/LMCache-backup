@@ -19,6 +19,7 @@ import pytest
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import TRANSFER_QUERY
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -518,6 +519,48 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     assert transfers == [0]
     ctx.storage_manager.reserve_write.assert_called_once()
     assert [blocks for _, blocks in state.pending_stores] == [[0, 1]]
+
+
+@pytest.mark.parametrize("subscribed", [True, False])
+def test_store_q_publishes_the_keys_it_committed_when_subscribed(
+    stub_device, monkeypatch, subscribed: bool
+) -> None:
+    """MP_STORE_KEYS links the request to the keys its store committed."""
+    ctx = _ctx()
+    ctx.resolve_obj_keys.return_value = [["obj-0"]]
+    ctx.storage_manager.reserve_write.return_value = {
+        "obj-0": MagicMock(get_size=MagicMock(return_value=8))
+    }
+    ctx.event_bus.has_subscribers.side_effect = lambda event_type: (
+        subscribed and event_type == EventType.MP_STORE_KEYS
+    )
+    monkeypatch.setattr(qstore_mod, "l1_owners_of", lambda objs: dict.fromkeys(objs, 0))
+    monkeypatch.setattr(
+        qstore_mod, "downsample_and_stage_block_ids", lambda _c, ids: ids
+    )
+    monkeypatch.setattr(qstore_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
+    module = _module(ctx)
+    cache_context = MagicMock()
+    cache_context.kv_layer_groups_manager.num_object_groups = 1
+    cache_context.kv_layer_groups_manager.num_kernel_groups = 1
+    cache_context.calculate_num_blocks.return_value = 2
+    module._q_contexts[1] = ContextEntry(
+        cache_context,
+        *REGISTER_ARGS,
+        TokenHasher(256),
+        time.monotonic(),
+        event_backend=stub_device,
+    )
+
+    _, ok = module.store_q(MagicMock(request_id="req-q"), 1, [[0, 1]], b"peer-handle")
+
+    assert ok
+    published = [
+        (c.args[0].session_id, c.args[0].metadata["keys"])
+        for c in ctx.event_bus.publish.call_args_list
+        if c.args[0].event_type == EventType.MP_STORE_KEYS
+    ]
+    assert published == ([("req-q", ["obj-0"])] if subscribed else [])
 
 
 def test_unregister_drops_the_ring_state(monkeypatch) -> None:
