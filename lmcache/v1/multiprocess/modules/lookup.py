@@ -13,6 +13,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
@@ -462,6 +463,10 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
+        prev_key = session.lookup_ipc_key
+        prev_hit_chunks = session.prefetch_hit_chunks
+        prev_locked_gids = session.prefetch_locked_gids
+        prev_layout = session.lookup_layout or registration
         session.begin_lookup(key, registration)
 
         group_layout_descs = registration.group_layout_descs
@@ -570,6 +575,30 @@ class LookupModule(DiscoverableModule):
                 )
             )
 
+        # An APC-shrink re-lookup still holds the read locks of the lookup it
+        # replaced: the connector releases them with the FREE after this
+        # lookup. Report them as held, or the admission check waits for them
+        # until the read-lock TTL expires.
+        held_bytes = 0
+        if (
+            (key.request_configs or {}).get("lmcache.hint.holds_previous_lookup")
+            and prev_key is not None
+            and prev_hit_chunks > 0
+        ):
+            prev_group_layouts = prev_layout.group_layout_descs or {}
+            for obj_key in resolve_prefetched_obj_keys(
+                self._ctx,
+                prev_key,
+                prev_hit_chunks,
+                prev_locked_gids,
+                prev_layout.token_hasher,
+                prev_layout,
+            ):
+                obj_layout = prev_group_layouts.get(
+                    obj_key.object_group_id, prev_layout.layout_desc
+                )
+                held_bytes += get_size_bytes(obj_layout.shapes, obj_layout.dtypes)
+
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
@@ -579,6 +608,7 @@ class LookupModule(DiscoverableModule):
                 attn_desc,
                 shard_replication_desc,
             ),
+            held_bytes=held_bytes,
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
