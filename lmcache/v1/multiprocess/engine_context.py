@@ -2,6 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
 import threading
@@ -11,6 +12,7 @@ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDe
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     UNFULL_CHUNK_ATTRIBUTE,
@@ -122,6 +124,32 @@ def finish_lookup_read(
         ctx.storage_manager.finish_read_prefetched(
             group_keys, read_locks=read_locks, l1_owners=l1_owners
         )
+
+
+def held_bytes_by_l1(
+    l1_owners: Mapping[ObjectKey, int],
+    group_layouts: Mapping[int, MemoryLayoutDesc],
+) -> dict[int, int]:
+    """Sum the sizes of read-locked objects per L1 holding them.
+
+    The result is the ``held_bytes`` of a :class:`PrefetchTaskSpec`.
+
+    Args:
+        l1_owners: The ``l1_manager_id`` holding each read-locked object.
+        group_layouts: The memory layout of each object group's objects.
+
+    Returns:
+        Bytes held per ``l1_manager_id``; L1s holding nothing are absent.
+
+    Raises:
+        KeyError: If an object's group has no layout in ``group_layouts``.
+    """
+    held: dict[int, int] = {}
+    for obj_key, l1_manager_id in l1_owners.items():
+        layout = group_layouts[obj_key.object_group_id]
+        size = get_size_bytes(layout.shapes, layout.dtypes)
+        held[l1_manager_id] = held.get(l1_manager_id, 0) + size
+    return held
 
 
 def validate_shard_geometry(world_size: int, tp_replicas: int, dcp_shards: int) -> None:

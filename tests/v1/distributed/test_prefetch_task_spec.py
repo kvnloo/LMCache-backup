@@ -111,6 +111,25 @@ class TestPrefetchTaskSpecValidation:
             PrefetchTaskSpec(key_groups=rows, fetching_policy=policy)
 
 
+class TestPrefetchTaskSpecHeldBytes:
+    def test_defaults_to_nothing_held(self):
+        assert dict(PrefetchTaskSpec(key_groups=[_row(1)]).held_bytes) == {}
+
+    def test_accepts_a_per_l1_mapping(self):
+        spec = PrefetchTaskSpec(key_groups=[_row(1)], held_bytes={3: 100, 4: 0})
+        assert spec.held_bytes == {3: 100, 4: 0}
+
+    @pytest.mark.parametrize("bad", [4096, 0, None, [1, 2]])
+    def test_a_non_mapping_is_rejected_at_construction(self, bad):
+        with pytest.raises(TypeError):
+            PrefetchTaskSpec(key_groups=[_row(1)], held_bytes=bad)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad", [{"l1": 1}, {1: "x"}, {1: -1}, {1: 1.5}, {1: True}])
+    def test_bad_entries_are_rejected_at_construction(self, bad):
+        with pytest.raises(ValueError):
+            PrefetchTaskSpec(key_groups=[_row(1)], held_bytes=bad)  # type: ignore[arg-type]
+
+
 class TestPrefetchTaskSpecShape:
     def test_group_size(self):
         rows = [

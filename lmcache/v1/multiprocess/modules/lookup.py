@@ -16,6 +16,7 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
+    PrefetchPriority,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -28,6 +29,7 @@ from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     check_chunk_hash_key,
     finish_lookup_read,
+    held_bytes_by_l1,
 )
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -464,6 +466,11 @@ class LookupModule(DiscoverableModule, EngineModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
+        prev_key = session.lookup_ipc_key
+        prev_hit_chunks = session.prefetch_hit_chunks
+        prev_locked_gids = session.prefetch_locked_gids
+        prev_layout = session.lookup_layout or registration
+        prev_owners = session.get_prefetch_owners()
         session.begin_lookup(key, registration)
 
         group_layout_descs = registration.group_layout_descs
@@ -572,6 +579,35 @@ class LookupModule(DiscoverableModule, EngineModule):
                 )
             )
 
+        # An APC-shrink re-lookup still holds the read locks of the lookup it
+        # replaced: the connector releases them with the FREE after this
+        # lookup. Report them as held in the L1s holding them, or the
+        # admission check waits for them until the read-lock TTL expires.
+        held_bytes: dict[int, int] = {}
+        if (
+            (key.request_configs or {}).get("lmcache.hint.holds_previous_lookup")
+            and prev_key is not None
+            and prev_hit_chunks > 0
+        ):
+            # Only full chunks are counted: an unfull chunk has its own,
+            # smaller layout, and leaving it out can only under-count.
+            prev_full_chunk_keys = resolve_prefetched_obj_keys(
+                self._ctx,
+                prev_key,
+                prev_hit_chunks,
+                prev_locked_gids,
+                prev_layout.token_hasher,
+                prev_layout,
+            )
+            prev_locks = {
+                obj_key: prev_owners[obj_key]
+                for obj_key in prev_full_chunk_keys
+                if obj_key in prev_owners
+            }
+            held_bytes = held_bytes_by_l1(
+                prev_locks, prev_layout.group_layout_descs or {}
+            )
+
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
@@ -581,6 +617,12 @@ class LookupModule(DiscoverableModule, EngineModule):
                 attn_desc,
                 shard_replication_desc,
             ),
+            held_bytes=held_bytes,
+            # A re-lookup that holds the replaced lookup's locks is a later leg
+            # of an admitted lookup. At NORMAL it could queue behind a request
+            # that waits for those very locks, and the controller would stop at
+            # that request without checking this one's held bytes.
+            priority=(PrefetchPriority.HIGH if held_bytes else PrefetchPriority.NORMAL),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,

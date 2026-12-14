@@ -142,7 +142,7 @@ def make_spec(
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
     priority: PrefetchPriority = PrefetchPriority.NORMAL,
-    held_bytes: int = 0,
+    held_bytes: dict[int, int] | None = None,
 ) -> PrefetchTaskSpec:
     """Build a request over the given rows."""
     return PrefetchTaskSpec(
@@ -152,7 +152,7 @@ def make_spec(
         allowed_l1_memory_tags=allowed_l1_memory_tags,
         allowed_l2_memory_tags=allowed_l2_memory_tags,
         priority=priority,
-        held_bytes=held_bytes,
+        held_bytes=held_bytes or {},
     )
 
 
@@ -2639,9 +2639,11 @@ class TestPrefetchLockedBudget:
             ctrl.stop()
             adapter.close()
 
-    def test_held_bytes_do_not_hold_back_the_next_leg(self, monkeypatch):
+    @pytest.mark.parametrize("on_this_l1", [True, False], ids=["same-l1", "other-l1"])
+    def test_held_bytes_make_room_only_in_their_l1(self, monkeypatch, on_this_l1):
         """The second leg of a lookup starts although the objects its first
-        leg holds, plus its own, exceed the watermark."""
+        leg holds, plus its own, exceed the watermark. Bytes held in another
+        L1 make no room in this one: there the leg waits for the release."""
         # No periodic retry: the request must start on its own submission.
         monkeypatch.setattr(
             "lmcache.v1.distributed.storage_controllers.prefetch_controller."
@@ -2666,20 +2668,24 @@ class TestPrefetchLockedBudget:
             assert row_bits(first) == [0, 1, 2, 3]
             held_bytes = l1_manager.get_prefetch_locked_bytes()
             assert held_bytes == 4 * OBJECT_BYTES
+            owner = l1_manager.l1_manager_id + (0 if on_this_l1 else 1)
 
             # 4 objects held + 2 requested > the 5.5 budget.
-            second = wait_for_result(
-                ctrl,
-                ctrl.submit_prefetch_request(
-                    single_row_spec(
-                        keys[4:6],
-                        priority=PrefetchPriority.HIGH,
-                        held_bytes=held_bytes,
-                    )
-                ),
+            second_id = ctrl.submit_prefetch_request(
+                single_row_spec(
+                    keys[4:6],
+                    priority=PrefetchPriority.HIGH,
+                    held_bytes={owner: held_bytes},
+                )
             )
-            assert row_bits(second) == [0, 1]
-            l1_manager.finish_read(keys)
+            if not on_this_l1:
+                assert wait_for_condition(
+                    lambda: ctrl.report_status()["high_priority_queue_size"] == 1
+                ), ctrl.report_status()
+                assert ctrl.query_prefetch_result(second_id) is None
+                l1_manager.finish_read(keys[0:4])
+            assert row_bits(wait_for_result(ctrl, second_id)) == [0, 1]
+            l1_manager.finish_read(keys[4:6] if not on_this_l1 else keys)
         finally:
             ctrl.stop()
             adapter.close()
@@ -2723,6 +2729,127 @@ class TestPrefetchLockedBudget:
             l1_manager.finish_read(held + cont_keys)
             assert row_bits(wait_for_result(ctrl, new_id)) == [0, 1, 2]
             l1_manager.finish_read(new_keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_high_requests_waiting_only_for_each_others_locks_do_not_deadlock(
+        self, monkeypatch
+    ):
+        """Two re-lookups each hold two objects and want four, against a 5.5
+        object budget: each counts the other's locks, so neither fits. They
+        wait only for each other, so the oldest must start (and the other
+        follows once the first is consumed), not both wait for the TTL."""
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        a_old, b_old = (
+            [make_object_key(i) for i in (0, 1)],
+            [make_object_key(i) for i in (2, 3)],
+        )
+        a_new, b_new, normal = (
+            [make_object_key(i) for i in range(10, 14)],
+            [make_object_key(i) for i in range(20, 24)],
+            [make_object_key(30)],
+        )
+        store_keys_in_l2(adapter, a_old + b_old + a_new + b_new + normal, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            for keys in (a_old, b_old):
+                assert row_bits(
+                    wait_for_result(
+                        ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+                    )
+                ) == [0, 1]
+            held = {l1_manager.l1_manager_id: 2 * OBJECT_BYTES}
+            a_id = ctrl.submit_prefetch_request(
+                single_row_spec(a_new, priority=PrefetchPriority.HIGH, held_bytes=held)
+            )
+            b_id = ctrl.submit_prefetch_request(
+                single_row_spec(b_new, priority=PrefetchPriority.HIGH, held_bytes=held)
+            )
+            normal_id = ctrl.submit_prefetch_request(single_row_spec(normal))
+
+            assert row_bits(wait_for_result(ctrl, a_id)) == [0, 1, 2, 3]
+            # B still waits for A's locks, which A's reader has not released.
+            assert ctrl.query_prefetch_result(b_id) is None
+            assert ctrl.query_prefetch_result(normal_id) is None
+
+            l1_manager.finish_read(a_old + a_new)
+            assert row_bits(wait_for_result(ctrl, b_id)) == [0, 1, 2, 3]
+            l1_manager.finish_read(b_old + b_new)
+            assert row_bits(wait_for_result(ctrl, normal_id)) == [0]
+            l1_manager.finish_read(normal)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_blocked_high_request_does_not_hold_back_a_later_high_one(self):
+        """A HIGH request that waits for budget (e.g. for another lookup's
+        locks) must not stop a later HIGH request that fits from starting,
+        or both wait for the read-lock TTL. NORMAL requests still wait while
+        any HIGH one does."""
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        held = [make_object_key(i) for i in range(3)]
+        big, small, normal = (
+            [make_object_key(i) for i in range(10, 13)],
+            [make_object_key(20)],
+            [make_object_key(30)],
+        )
+        store_keys_in_l2(adapter, held + big + small + normal, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            assert row_bits(
+                wait_for_result(
+                    ctrl, ctrl.submit_prefetch_request(single_row_spec(held))
+                )
+            ) == [0, 1, 2]
+            # 3 locked + 3 requested > 5.5: the big HIGH request waits.
+            big_id = ctrl.submit_prefetch_request(
+                single_row_spec(big, priority=PrefetchPriority.HIGH)
+            )
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["high_priority_queue_size"] == 1
+            ), ctrl.report_status()
+            normal_id = ctrl.submit_prefetch_request(single_row_spec(normal))
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["pending_queue_size"] == 1
+            ), ctrl.report_status()
+
+            # 3 locked + 1 requested fits, although the big one is ahead of it.
+            small_id = ctrl.submit_prefetch_request(
+                single_row_spec(small, priority=PrefetchPriority.HIGH)
+            )
+            assert row_bits(wait_for_result(ctrl, small_id)) == [0]
+
+            # The NORMAL request would fit too, but a HIGH one still waits.
+            assert ctrl.query_prefetch_result(big_id) is None
+            assert ctrl.query_prefetch_result(normal_id) is None
+            assert ctrl.report_status()["pending_queue_size"] == 1
+
+            l1_manager.finish_read(held + small)
+            assert row_bits(wait_for_result(ctrl, big_id)) == [0, 1, 2]
+            assert row_bits(wait_for_result(ctrl, normal_id)) == [0]
+            l1_manager.finish_read(big + normal)
         finally:
             ctrl.stop()
             adapter.close()

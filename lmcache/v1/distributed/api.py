@@ -284,8 +284,9 @@ class PrefetchPriority(enum.Enum):
     ``NORMAL`` -- waits in arrival order under the in-flight watermark.
 
     ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
-    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
-    new lookups cannot take the budget an admitted lookup needs to finish.
+    sparse leg, or an APC-shrink re-lookup that holds its predecessor's
+    locks). No ``NORMAL`` request starts while a ``HIGH`` one waits, so new
+    lookups cannot take the budget an admitted lookup needs to finish.
     """
 
     NORMAL = enum.auto()
@@ -689,8 +690,10 @@ class PrefetchTaskSpec:
             none.
         priority: See :class:`PrefetchPriority`.
         held_bytes: L1 bytes the caller's lookup already holds read-locked
-            from an earlier leg. They are not counted against this request,
-            since they stay locked until it has run.
+            from an earlier leg, per ``l1_manager_id`` of the L1 holding
+            them (as in :attr:`PrefetchResult.l1_owners`). They are not
+            counted against this request in that L1, since they stay locked
+            until it has run; they make no room in any other L1.
 
     Note:
         Every key group holds the same number of keys (``group_size``). The
@@ -708,7 +711,7 @@ class PrefetchTaskSpec:
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     priority: PrefetchPriority = PrefetchPriority.NORMAL
-    held_bytes: int = 0
+    held_bytes: Mapping[int, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.key_groups:
@@ -724,6 +727,25 @@ class PrefetchTaskSpec:
                 "PrefetchTaskSpec: every key group must have the same number "
                 f"of keys, got {[len(row.keys) for row in self.key_groups]}"
             )
+        # Checked here, not at admission: a bad value (e.g. the old single
+        # int total) would otherwise raise in the controller's queue scan
+        # and leave the request queued.
+        if not isinstance(self.held_bytes, Mapping):
+            raise TypeError(
+                "PrefetchTaskSpec: held_bytes must map l1_manager_id to bytes, "
+                f"got {type(self.held_bytes).__name__}"
+            )
+        for l1_id, nbytes in self.held_bytes.items():
+            if (
+                not isinstance(l1_id, int)
+                or not isinstance(nbytes, int)
+                or isinstance(nbytes, bool)
+                or nbytes < 0
+            ):
+                raise ValueError(
+                    "PrefetchTaskSpec: held_bytes must map int l1_manager_id "
+                    f"to non-negative int bytes, got {l1_id!r}: {nbytes!r}"
+                )
 
     @property
     def group_size(self) -> int:
