@@ -1223,14 +1223,70 @@ class PrefetchController(StorageControllerInterface):
             else:
                 self._pending_queue.append(item)
 
+    def _target_l1_indices(self) -> set[int]:
+        """The L1 managers that prefetched objects are loaded into."""
+        return {
+            self._l2_affinity[adapter_idx]
+            for adapter_idx in self._l2_adapters
+            if adapter_idx not in self._draining
+        }
+
+    def _locked_target_l1_ids(self) -> set[int]:
+        """The target L1 managers (by id) that hold prefetch locks."""
+        return {
+            l1_manager.l1_manager_id
+            for l1_manager in (self._l1_managers[i] for i in self._target_l1_indices())
+            if l1_manager.get_memory_usage()[1]
+            and l1_manager.get_prefetch_locked_bytes()
+        }
+
+    def _waiting_only_for_each_other(self) -> bool:
+        """Whether the queued ``HIGH`` requests wait only for one another.
+
+        True when nothing is in flight and every prefetch lock still held in
+        a target L1 belongs to the earlier leg of a queued request
+        (``held_objects``, counted once per object). Those locks are released
+        only after the queued request that holds them has run, so two such
+        requests, each counting the other's locks, would wait for the read TTL
+        to expire.
+        """
+        if self._in_flight_requests:
+            return False
+        for l1_idx in self._target_l1_indices():
+            l1_manager = self._l1_managers[l1_idx]
+            if l1_manager.get_memory_usage()[1] == 0:
+                continue
+            if l1_manager.get_staging_memory_usage():
+                return False  # a writer will finish and wake the queue
+            # Each object counts once, however many queued requests hold it:
+            # L1 counts a locked object once as well.
+            queued_objects: dict[ObjectKey, int] = {}
+            for _, spec in self._high_priority_queue:
+                for obj_key, (owner, size) in spec.held_objects.items():
+                    if owner == l1_manager.l1_manager_id:
+                        queued_objects[obj_key] = size
+            if l1_manager.get_prefetch_locked_bytes() > sum(queued_objects.values()):
+                return False  # someone else's locks: their reader releases them
+        return True
+
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
-        ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
-        order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits. Account for outstanding lookups once per non-empty pass.
+        ``_can_admit_new_prefetch``): ``HIGH`` priority first, then ``NORMAL``
+        ones, none of which starts while a ``HIGH`` one waits. Account for
+        outstanding lookups once per pass.
+
+        ``HIGH`` requests start in arrival order among those that fit: one
+        that waits (e.g. for another lookup's locks) does not hold back a
+        later one that fits, or each could wait for the other's locks until
+        the read TTL expires. A waiting request is overtaken only while
+        others fit, and the locks they take are released with their own
+        reads. If none fits but they wait only for each other's locks (see
+        ``_waiting_only_for_each_other``), the oldest of those that hold
+        some of those locks, in an L1 they are waited for in, starts
+        anyway: nothing else can release them.
+        ``NORMAL`` requests keep strict arrival order.
         """
-        queue = self._high_priority_queue or self._pending_queue
-        if not queue:
+        if not (self._high_priority_queue or self._pending_queue):
             return
 
         # Only the loop thread advances existing requests, between passes.
@@ -1239,8 +1295,45 @@ class PrefetchController(StorageControllerInterface):
             for request in self._in_flight_requests.values()
             if request.phase == PrefetchPhase.LOOKUP
         )
-        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
-            request_id, spec = queue.popleft()
+        while self._high_priority_queue or self._pending_queue:
+            if self._high_priority_queue:
+                queue = self._high_priority_queue
+                index = next(
+                    (
+                        i
+                        for i, (_, queued_spec) in enumerate(queue)
+                        if self._can_admit_new_prefetch(queued_spec, lookup_bytes)
+                    ),
+                    None,
+                )
+                if index is None:
+                    if not self._waiting_only_for_each_other():
+                        return
+                    # Start one that holds some of the locks being waited
+                    # for, in an L1 they are waited for in: a request that
+                    # holds none (a sparse leg after a prefix miss), or only
+                    # locks in another L1, would not release anything.
+                    blocking = self._locked_target_l1_ids()
+                    index = next(
+                        (
+                            i
+                            for i, (_, s) in enumerate(queue)
+                            if any(
+                                owner in blocking
+                                for owner, _ in s.held_objects.values()
+                            )
+                        ),
+                        None,
+                    )
+                    if index is None:
+                        return
+            else:
+                queue = self._pending_queue
+                if not self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
+                    return
+                index = 0
+            request_id, spec = queue[index]
+            del queue[index]
             try:
                 self._start_lookup_phase(request_id, spec)
             except Exception:
@@ -1249,9 +1342,6 @@ class PrefetchController(StorageControllerInterface):
                 if request is not None:
                     self._abort_request(request)
 
-            queue = self._high_priority_queue or self._pending_queue
-            if not queue:
-                return
             request = self._in_flight_requests.get(request_id)
             if request is not None and request.phase == PrefetchPhase.LOOKUP:
                 lookup_bytes += request.get_max_load_bytes()
@@ -1280,11 +1370,7 @@ class PrefetchController(StorageControllerInterface):
             True if ``spec`` may start.
         """
         request_bytes = _get_max_load_bytes(spec.key_groups)
-        target_l1_indices = {
-            self._l2_affinity[adapter_idx]
-            for adapter_idx in self._l2_adapters
-            if adapter_idx not in self._draining
-        }
+        target_l1_indices = self._target_l1_indices()
         idle = not self._in_flight_requests
         for l1_idx in target_l1_indices:
             l1_manager = self._l1_managers[l1_idx]
@@ -1292,7 +1378,9 @@ class PrefetchController(StorageControllerInterface):
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
             locked_bytes = max(
-                0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+                0,
+                l1_manager.get_prefetch_locked_bytes()
+                - spec.held_bytes.get(l1_manager.l1_manager_id, 0),
             )
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1

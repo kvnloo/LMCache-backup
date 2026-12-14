@@ -23,7 +23,7 @@ import torch
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import CBMatchResult
 from lmcache.v1.common.token_codec import pack_token_ids
-from lmcache.v1.distributed.api import PrefetchPriority
+from lmcache.v1.distributed.api import ObjectKey, PrefetchPriority
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.blend.lookup import _CBUnifiedJob
@@ -459,20 +459,33 @@ class TestLookupOnlyRequestEnds:
         assert submit.args[3] is PrefetchPriority.HIGH
         assert job.non_prefix == [first, later]
 
-    def test_prefix_held_bytes_sums_the_locked_prefix_cells(self):
-        """Rows are group-major / rank-minor; each counts at its group's size."""
+    def test_prefix_held_bytes_sums_the_locked_prefix_keys_per_l1(self):
+        """Each key the prefix leg locked counts at its group's size, in the
+        L1 that holds it."""
         layouts = {
             0: SimpleNamespace(shapes=[torch.Size([2, 8])], dtypes=[torch.int16]),
             3: SimpleNamespace(shapes=[torch.Size([4, 8])], dtypes=[torch.int16]),
         }
         read = SimpleNamespace(prefix_gids=(0, 3))
-        job = _CBUnifiedJob(matches=[], prefix_hit_counts=(5, 5, 2, 1))
+
+        def obj_key(chunk: int, gid: int) -> ObjectKey:
+            return ObjectKey(bytes([chunk]) * 32, "m", 0, gid)
+
+        job = _CBUnifiedJob(
+            matches=[],
+            prefix_l1_owners={
+                obj_key(0, 0): 0,
+                obj_key(1, 0): 1,
+                obj_key(0, 3): 0,
+                obj_key(1, 3): 0,
+            },
+        )
 
         held = BlendModule._prefix_held_bytes(job, (read, layouts, None))
 
-        assert held == (5 + 5) * 32 + (2 + 1) * 64
+        assert held == {0: 32 + 2 * 64, 1: 32}
         no_prefix = _CBUnifiedJob(matches=[])
-        assert BlendModule._prefix_held_bytes(no_prefix, (read, layouts, None)) == 0
+        assert BlendModule._prefix_held_bytes(no_prefix, (read, layouts, None)) == {}
 
     def test_lookup_with_retrievable_matches_leaves_request_open(self):
         """A retrieve will follow, and it owns CB_REQUEST_END (per rank at TP>1)."""
