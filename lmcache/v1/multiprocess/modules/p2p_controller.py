@@ -221,6 +221,8 @@ class P2PController(DiscoverableModule, EngineModule):
         self._instances_url = ""
         self._http_client: httpx.Client | None = None
         self._poll_thread: PeriodicThread | None = None
+        self._poll_worker: threading.Thread | None = None
+        self._registration_id = ""
 
         if p2p_config.enabled:
             self._start_orchestration(coordinator_config)
@@ -249,12 +251,13 @@ class P2PController(DiscoverableModule, EngineModule):
                 f"P2P requires a registerable L1 buffer; L1 "
                 f"{l1_manager.config.tag!r} exposes none"
             )
-        initialize_transfer_channel_context(
+        channel = initialize_transfer_channel_context(
             self._p2p_config.transfer_engine,
             l1_memory_desc,
             listen_url=self._p2p_config.effective_listen_url,
             advertise_url=self._p2p_config.advertise_url,
         )
+        self._registration_id = channel.registration_id
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)
         self._http_client = httpx.Client(timeout=timeout)
@@ -264,7 +267,7 @@ class P2PController(DiscoverableModule, EngineModule):
             execute_fn=self._poll_cycle,
             level=ThreadLevel.MEDIUM,
         )
-        self._poll_thread.start()
+        self._poll_worker = self._poll_thread.start()
 
     @property
     def context(self) -> MPCacheServerContext:
@@ -290,9 +293,19 @@ class P2PController(DiscoverableModule, EngineModule):
         }
 
     def close(self) -> None:
-        """Stop the poll thread and release peer adapters and the channel."""
+        """Stop discovery and drain peer adapters before deleting the channel.
+
+        Raises:
+            TimeoutError: A remaining peer did not drain. Keep the context
+                alive for its outstanding transfers and allow a close retry.
+        """
         if self._poll_thread is not None:
             self._poll_thread.stop()
+            # stop() has a bounded join. Discovery may still be draining an
+            # adapter already detached from the storage manager's active list.
+            if self._poll_worker is not None:
+                self._poll_worker.join()
+                self._poll_worker = None
             self._poll_thread = None
 
         for peer_id in list(self._adapters.keys()):
@@ -303,6 +316,12 @@ class P2PController(DiscoverableModule, EngineModule):
             self._http_client = None
 
         if self._p2p_config.enabled:
+            # Configured peers are not in the discovery table. Their workers
+            # can still be using the agent when the server closes its modules.
+            storage = self._ctx.storage_manager
+            for descriptor, _adapter in storage.l2_adapters():
+                if descriptor.type_name == "p2p":
+                    storage.delete_l2_adapter(descriptor.index)
             delete_transfer_channel_context()
 
     # -----------------------------------------------------------------
@@ -468,7 +487,11 @@ class P2PController(DiscoverableModule, EngineModule):
                     oom_keys.append(key)
                 continue
             addresses.append(
-                TransferChannelAddress(offset=obj.shm_offset, size=obj.shm_byte_length)
+                TransferChannelAddress(
+                    offset=obj.shm_offset,
+                    size=obj.shm_byte_length,
+                    registration_id=self._registration_id,
+                )
             )
         if oom_keys:
             get_event_bus().publish(
@@ -603,6 +626,7 @@ class P2PController(DiscoverableModule, EngineModule):
             address = TransferChannelAddress(
                 offset=obj.shm_offset,
                 size=obj.shm_byte_length,
+                registration_id=self._registration_id,
             )
             for i in positions.get(key, ()):
                 addresses[i] = address

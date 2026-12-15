@@ -4,7 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Third Party
 import httpx
@@ -28,6 +28,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.modules import p2p_controller
@@ -744,6 +745,53 @@ def test_close_removes_all_adapters():
 
     removed = {c.args[0] for c in ctx.storage_manager.delete_l2_adapter.call_args_list}
     assert removed == {7, 8}
+
+
+def test_close_drains_configured_peers_before_deleting_context() -> None:
+    """Configured peer workers also depend on the controller's global context."""
+    controller, ctx = _make_controller()
+    _enable_polling(controller)
+    peer = L2AdapterDescriptor(
+        index=9, config=P2PL2AdapterConfig("grpc://peer:9555", "peer:7600")
+    )
+    other = MagicMock(index=10, type_name="mock")
+    ctx.storage_manager.l2_adapters.return_value = [
+        (peer, MagicMock()),
+        (other, MagicMock()),
+    ]
+    events: list[int | str] = []
+    ctx.storage_manager.delete_l2_adapter.side_effect = events.append
+    with patch.object(
+        p2p_controller,
+        "delete_transfer_channel_context",
+        side_effect=lambda: events.append("context"),
+    ):
+        controller.close()
+    assert events == [9, "context"]
+
+
+def test_close_waits_for_detached_discovery_adapter() -> None:
+    """A timed stop may return while discovery is still inside adapter.close."""
+    ctx = MagicMock()
+    events: list[str] = []
+    with (
+        patch.object(p2p_controller, "initialize_transfer_channel_context"),
+        patch.object(p2p_controller, "create_periodic_thread") as create,
+        patch.object(
+            p2p_controller,
+            "delete_transfer_channel_context",
+            side_effect=lambda: events.append("context"),
+        ),
+    ):
+        discovery = create.return_value
+        discovery.stop.side_effect = lambda: events.append("stop")
+        worker = discovery.start.return_value
+        worker.join.side_effect = lambda: events.append("detached adapter closed")
+        controller = P2PController(
+            ctx, P2PConfig(advertise_url="me:1"), CoordinatorConfig(), "self"
+        )
+        controller.close()
+    assert events == ["stop", "detached adapter closed", "context"]
 
 
 # ============================================================================
