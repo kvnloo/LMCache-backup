@@ -4,8 +4,8 @@
 Warm-prefetch dispatch to a named MP server, thin over the
 :class:`PrefetchManager` on the typed :class:`CoordinatorContext` (resolved via
 :func:`get_context`). Handlers map fleet-routing failures to HTTP directly --
-``404`` for an unknown ``instance_id`` and ``502`` when an MP server is
-unreachable or rejects a proxied call.
+``404`` for an unknown ``instance_id`` and ``502`` for upstream failures.
+Prefetch submissions preserve the MP server's ``400`` validation errors.
 
 Quota writes, combined quota+usage status, pins and delete act on the eviction
 controller's state, so that controller brings them itself
@@ -56,8 +56,8 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
         sequence was shorter than one chunk -- ``status`` ``"noop"``).
 
     Raises:
-        HTTPException: 404 if ``instance_id`` is not registered; 502 if the
-            target server is unreachable or rejects the submit.
+        HTTPException: 400 for invalid prefetch requests, 404 for an unknown
+            instance, or 502 for other upstream failures.
     """
     ctx = get_context(request)
     prefetch = ctx.controllers.get(PrefetchManager)
@@ -76,6 +76,15 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
             body=_forwarded_prefetch_body(body),
         )
     except httpx.HTTPError as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 400:
+            try:
+                payload = exc.response.json()
+            except ValueError:
+                payload = None
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            if not isinstance(detail, str):
+                detail = "Invalid prefetch request"
+            raise HTTPException(status_code=400, detail=detail) from None
         raise HTTPException(
             status_code=502,
             detail=f"prefetch submit to {body.instance_id!r} failed: {exc}",

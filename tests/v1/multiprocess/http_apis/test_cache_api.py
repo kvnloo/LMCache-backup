@@ -573,6 +573,45 @@ class TestPrefetchEndpoint:
         assert response.status_code == 503, response.text
         assert ctx.storage_manager.submit_calls == [call]
 
+    @pytest.mark.parametrize(
+        "registrations, chunks",
+        [
+            ([("a", 8), (None, 4)], 2),
+            ([("a", 8)], 1),
+            ([("a", 8), ("b", 8)], 1),
+            ([("a", 8), ("b", 4)], None),
+        ],
+        ids=["legacy-first", "single", "equivalent", "ambiguous"],
+    )
+    def test_prefetch_without_engine_id(self, registrations, chunks):
+        ctx = _ctx(layout=None)
+        for engine_id, size in registrations:
+            ctx.layout_desc_registry.register(
+                "m", 2, MemoryLayoutDesc([], []), size, "blake3", engine_id=engine_id
+            )
+        client = TestClient(_make_prefetch_app(ctx))
+        resp = client.post("/cache/prefetches", json=_prefetch_body(list(range(8))))
+        if chunks is None:
+            assert resp.status_code == 400
+            assert "specify engine_id" in resp.json()["detail"]
+            assert not ctx.storage_manager.submit_calls
+        else:
+            assert resp.status_code == 202
+            assert resp.json()["chunks"] == chunks
+
+    @pytest.mark.parametrize("model, size", [("other", 2), ("m", 1)])
+    def test_mismatched_engine_never_falls_back_to_legacy(self, model, size):
+        ctx = _ctx(layout=object())
+        ctx.layout_desc_registry.register(
+            model, size, MemoryLayoutDesc([], []), 4, "blake3", engine_id="a"
+        )
+        client = TestClient(_make_prefetch_app(ctx))
+        body = {**_prefetch_body([1, 2, 3, 4]), "engine_id": "a"}
+        resp = client.post("/cache/prefetches", json=body)
+        assert resp.status_code == 503
+        assert "engine_id='a' model_name='m' world_size=2" in resp.json()["detail"]
+        assert not ctx.storage_manager.submit_calls
+
     def test_request_tags_are_an_immutable_canonical_snapshot(self):
         tags = {"version": "2", "adapter": "A"}
         request = PrefetchRequest("m", 1, [1, 2, 3, 4], tags=tags)

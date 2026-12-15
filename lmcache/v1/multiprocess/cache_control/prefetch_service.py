@@ -189,6 +189,11 @@ class PrefetchService:
             )
         )
         if registration is None:
+            if engine_id is not None:
+                raise Unavailable(
+                    f"no matching layout registered for engine_id={engine_id!r} "
+                    f"model_name={key.model_name!r} world_size={key.world_size}"
+                )
             raise Unavailable(
                 f"no layout registered for model_name={key.model_name!r} "
                 f"world_size={key.world_size}; the model has not allocated "

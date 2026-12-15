@@ -84,6 +84,27 @@ def _mock_mp_server(
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
+@pytest.mark.parametrize("upstream, expected", [(400, 400), (503, 502)])
+def test_prefetch_submit_preserves_validation_errors(upstream, expected):
+    detail = "Multiple engine layouts match; specify engine_id"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(upstream, json={"detail": detail})
+
+    with _client() as client:
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        resp = client.post("/cache/prefetches", json=_prefetch_body("mp-1"))
+        assert resp.status_code == expected
+        if expected == 400:
+            assert resp.json() == {"detail": detail}
+
+
 def test_prefetch_unknown_instance_returns_404():
     """Targeting an unregistered instance must 404 (before any dispatch)."""
     with _client() as client:
@@ -173,7 +194,7 @@ def test_prefetch_by_keys_preserves_the_keys_form(engine_id):
 def test_prefetch_by_keys_rejects_keys_no_single_setup_holds(second_key: str):
     """One prefetch warms one model's layout, so its keys must share model,
     world size, salt and tags, and their kv_rank must pack a world size.
-    That is the caller's error, a 422 here, not a 502 relayed from the node."""
+    That is the caller's error, a 422 here, before any dispatch to the node."""
     with _pin_client() as client:
         ctx = client.app.state.ctx
         first = _resolve(ctx)[0]
