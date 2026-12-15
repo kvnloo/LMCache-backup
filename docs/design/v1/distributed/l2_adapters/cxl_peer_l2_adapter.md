@@ -43,3 +43,20 @@ be unpinned.
   close the adapter, which ends the old leases. Until then a retrieve can copy
   bytes the new owner already overwrote; nothing in the pool itself marks the
   restart.
+
+## Discovery
+
+`--p2p-load-mode cxl` turns it on. The server adds a CXL shadow L1 and
+registers its `DevDaxSlab` (pool, range, read TTL, a session id per process)
+as coordinator metadata. The P2P controller, otherwise the same as for `l1`,
+serves `(CXL, LOCAL)` instead of the DRAM L1, starts no transfer channel, and
+connects each server of the same pool.
+
+- **Overlapping slabs**: their servers overwrite each other's KV, so nobody
+  borrows from any of them, and one already connected is removed at the same
+  poll. A crashed owner that restarts under a new instance id looks the same
+  until the coordinator drops its old registration (30 s by default); it is
+  borrowed from again after that.
+- **Refused removal**: the adapter no longer serves lookups, so the peer is
+  not reported as connected. Every poll retries the removal, and a peer that
+  is listed reconnects once it succeeds.

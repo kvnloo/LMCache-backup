@@ -237,7 +237,8 @@ class RuntimePluginConfig:
 class P2PConfig:
     """Configuration for peer-to-peer KV transfer.
 
-    P2P is enabled when :attr:`advertise_url` is non-empty. It additionally
+    P2P is enabled when :attr:`advertise_url` is non-empty or
+    :attr:`load_mode` is cxl. It additionally
     requires a coordinator URL for peer discovery (validated at startup).
     """
 
@@ -261,6 +262,13 @@ class P2PConfig:
     transfer_engine: str = "nixl"
     """Transfer-channel implementation to use."""
 
+    load_mode: str = "l1"
+    """l1 copies a peer's objects into the DRAM L1 at lookup; cxl borrows
+    them in place from a CXL pool every server maps."""
+
+    cxl_pool_id: str = ""
+    """Name of the shared CXL pool (load mode cxl)."""
+
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
 
@@ -276,8 +284,20 @@ class P2PConfig:
 
         Raises:
             ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+                threshold is outside (0, 1], the load mode is unknown, only
+                one of load mode cxl and a pool id is set, or load mode cxl is
+                combined with writes or an advertise URL.
         """
+        if self.load_mode not in ("l1", "cxl"):
+            raise ValueError(f"Unknown P2P load mode {self.load_mode!r}")
+        cxl = self.load_mode == "cxl"
+        if cxl != bool(self.cxl_pool_id):
+            raise ValueError("--p2p-load-mode cxl and --p2p-cxl-pool-id go together")
+        if cxl and (self.enable_write or self.advertise_url):
+            raise ValueError(
+                "--p2p-load-mode cxl excludes --enable-p2p-write and "
+                "--p2p-advertise-url: it starts no transfer channel"
+            )
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -288,8 +308,8 @@ class P2PConfig:
 
     @property
     def enabled(self) -> bool:
-        """Whether P2P is enabled (an advertise URL is configured)."""
-        return bool(self.advertise_url)
+        """Whether P2P is enabled (an advertise URL or load mode cxl)."""
+        return bool(self.advertise_url) or self.load_mode == "cxl"
 
     @property
     def effective_listen_url(self) -> str:
@@ -819,6 +839,19 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-load-mode",
+        choices=["l1", "cxl"],
+        default="l1",
+        help="l1 (default): copy a peer's objects into the DRAM L1 at lookup. "
+        "cxl: borrow them in place from a CXL pool every server maps; needs a "
+        "Device-DAX L1 and --p2p-cxl-pool-id, but no --p2p-advertise-url.",
+    )
+    group.add_argument(
+        "--p2p-cxl-pool-id",
+        default="",
+        help="Name of the shared CXL pool for --p2p-load-mode cxl.",
+    )
     return parser
 
 
@@ -843,6 +876,8 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        load_mode=getattr(args, "p2p_load_mode", "l1"),
+        cxl_pool_id=getattr(args, "p2p_cxl_pool_id", ""),
     )
 
 

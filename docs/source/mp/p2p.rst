@@ -125,6 +125,37 @@ heartbeat interval doubles as the peer-discovery poll interval. See
    and noticeably improves transfer performance. The default (4 KB) is fine for
    non-P2P deployments.
 
+.. _p2p-cxl-borrowing:
+
+CXL borrowing (experimental)
+----------------------------
+
+When several hosts attach one CXL memory pool, ``--p2p-load-mode cxl`` lets a
+server read a peer's KV in place instead of copying it over the network. Each
+server's L1 is its own slab of the pool; the borrower maps the owner's slab
+and copies from it straight into GPU memory, using none of its own L1.
+
+.. code-block:: bash
+
+   lmcache server ... --coordinator-url http://coord:9300 \
+     --l1-devdax-path /dev/dax0.0 --l1-size-gb 64 --l1-devdax-offset-gb 0 \
+     --l1-align-bytes 2097152 --no-l1-use-lazy --shm-name "" \
+     --p2p-load-mode cxl --p2p-cxl-pool-id pool0
+
+Give every server the same device and pool id, and its own range: the next
+server uses ``--l1-devdax-offset-gb 64``. Servers of a pool find each other
+through the coordinator, without ``--p2p-advertise-url``.
+
+* ``--enable-p2p-write`` is refused, and ``--l1-read-ttl-seconds`` must be
+  above 5.
+* ``--p2p-advertise-url`` is refused too: no transfer channel listens.
+* Servers whose ranges overlap are not borrowed from, by any server, and log a
+  warning. An owner that crashed and restarts also overlaps its old
+  registration, until the coordinator drops it (``--instance-timeout``).
+* After an owner restarts, a chunk borrowed before the restart may already be
+  overwritten until the borrower's next coordinator poll, which ends those
+  borrows.
+
 Transfer engine backends
 ------------------------
 
