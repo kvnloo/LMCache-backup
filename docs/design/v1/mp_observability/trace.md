@@ -18,6 +18,73 @@ contracts see [EVENTS.md](EVENTS.md).
 
 ---
 
+## 0. Status: the `storage` level is disabled (LM-1321)
+
+The `storage` level is switched off while LM-1321 freezes the
+`StorageManager` interface. The rest of this document describes the design
+as it will run again once re-enabled; the `events` level (§12) is unaffected.
+
+**Why.** A `storage` record is keyed by the qualified name of the
+`StorageManager` method it captured, and replay dispatches on that name
+with the recorded keyword arguments (§9.2–9.3), so the method names and
+argument names are a wire format. LM-1321 removes `read_prefetched_results`,
+renames `finish_read_prefetched` to `finish_read` and changes
+`abandon_prefetch_task`. Keeping the recorder, the dispatcher and the schema
+version in step with each interface PR costs more than the feature returns
+today: `unsafe_read`, which most retrieve paths use, is not traced, so a
+replay already misses most reads.
+
+**What is off.**
+
+| Surface | Behavior while disabled |
+|---|---|
+| `--trace-level storage` | `parse_args_to_observability_config` raises `ValueError` naming LM-1321, before any part of the server starts. |
+| `lmcache trace replay` | `ReplayCommand.execute` prints one line naming LM-1321 to stderr and exits with status 1, without reading the file. |
+| `StorageManager` call events | Not published. The `@enable_tracing` decorators and the manual `publish_call_event` calls in `storage_manager.py` stay in place but are inert: the gate (§4) is flipped on only by a recorder with `captures_calls = True`, i.e. `StorageTraceRecorder`, which only the refused level builds. The cost per call stays one boolean check. |
+
+The decorators were left in place rather than removed so the interface PRs
+can rename or delete methods without also editing trace instrumentation,
+and so this change does not touch any `StorageManager` method.
+
+**What still works.** `lmcache trace info` (it only reads files),
+`--trace-level events`, `EventsTraceRecorder` and
+`lmcache trace replay-events` (which use `TraceReader`, `format.py` and the
+`events` constants in `lifecycle.py`, none of them gated). The recorder,
+reader, codecs, dispatcher, driver and stats code remain in the tree and are
+not deleted.
+
+**Tests.** Tests that drive storage replay are skipped with a reason naming
+LM-1321: `tests/cli/commands/trace/test_driver.py` (whole module),
+`TestDefaultDispatcher` in `test_dispatch.py`, and the two
+record-and-replay tests in `tests/v1/distributed/test_multi_l1.py`. Tests of
+the generic dispatcher, the stats collector, the decorator, the codecs and
+the recorder/reader still run. `tests/cli/commands/trace/test_replay_command.py`
+and `TestTraceLevelArgs` in `tests/v1/mp_observability/test_config.py` pin the
+refusals.
+
+**Re-enabling.** Once the interface is frozen:
+
+1. Point the instrumentation at the frozen methods: the `@enable_tracing`
+   and `publish_call_event` sites in `storage_manager.py`, and the handlers
+   `build_default_dispatcher` registers in
+   `lmcache/cli/commands/trace/_dispatch.py`. Decide whether `unsafe_read`
+   is traced, since without it replay misses most reads.
+2. Bump `TRACE_SCHEMA_VERSION` in `trace/format.py` (2 → 3) so `TraceReader`
+   refuses `storage` files recorded against the old method names. The
+   `events` level ignores this version and needs no change.
+3. Remove the two refusals: the `trace_level == "storage"` check in
+   `parse_args_to_observability_config`, and the body of
+   `ReplayCommand.execute`, which goes back to `run_trace_replay(args)`;
+   restore the `--trace-level` and `replay` help texts.
+4. Remove the LM-1321 skips (`grep -rn LM-1321 tests`), update those tests
+   to the new names, and replace the refusal tests with a record-then-replay
+   test.
+5. Remove the LM-1321 notes from the user docs (`grep -rn LM-1321 docs`,
+   leaving `docs/source/locale/` to the localization workflow) and from this
+   section.
+
+---
+
 ## 1. Goals and non-goals
 
 ### Goals
@@ -328,7 +395,7 @@ arg group:
 
 | Flag | Description |
 |------|-------------|
-| `--trace-level {storage,events}` | **Primary enable flag.** `storage` records StorageManager calls; `events` records the cache-event stream (see §12). |
+| `--trace-level {storage,events}` | **Primary enable flag.** `storage` records StorageManager calls (disabled for LM-1321, see §0); `events` records the cache-event stream (see §12). |
 | `--trace-output FILE` | Output path. Optional; if omitted while `--trace-level` is set, a timestamped file under `$TMPDIR` is minted (`lmcache-trace-<pid>-<UTC>.lct`) and its path is logged at INFO. |
 
 Both flags flow through `ObservabilityConfig` and are consumed by

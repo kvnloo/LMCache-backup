@@ -91,7 +91,9 @@ class ObservabilityConfig:
 
     trace_level: str | None = None
     """If set, enables trace recording at the given level: ``"storage"``
-    records StorageManager calls for replay; ``"events"`` records the
+    records StorageManager calls for replay (temporarily disabled for
+    LM-1321: :func:`parse_args_to_observability_config` refuses it);
+    ``"events"`` records the
     cache-event stream the server emits for the coordinator, with or
     without a coordinator configured.  See
     :mod:`lmcache.v1.mp_observability.trace` for details."""
@@ -310,10 +312,12 @@ def add_observability_args(
         type=str,
         choices=["storage", "events"],
         default=None,
-        help="Enable trace recording at the given level. 'storage' records "
-        "StorageManager public-API calls for replay. 'events' records the "
-        "cache-event stream this server emits for the coordinator, with or "
-        "without --coordinator-url, so a fleet can be captured for replay.",
+        help="Enable trace recording at the given level. 'storage' "
+        "(StorageManager calls for replay) is temporarily disabled while the "
+        "StorageManager interface is being frozen (LM-1321) and is refused at "
+        "startup. 'events' records the cache-event stream this server emits "
+        "for the coordinator, with or without --coordinator-url, so a fleet "
+        "can be captured for replay.",
     )
     trace_group.add_argument(
         "--trace-output",
@@ -337,6 +341,11 @@ def parse_args_to_observability_config(
 
     Returns:
         The configuration object.
+
+    Raises:
+        ValueError: If the flags conflict or are out of range, or if
+            ``--trace-level storage`` is requested (temporarily disabled,
+            LM-1321).
     """
     config = ObservabilityConfig(
         enabled=not args.disable_observability,
@@ -365,6 +374,17 @@ def parse_args_to_observability_config(
         trace_level=args.trace_level,
         trace_output=args.trace_output,
     )
+
+    # Storage traces are keyed by StorageManager method names, which LM-1321
+    # is changing; a file recorded now could not be replayed, so refuse
+    # rather than write it. Re-enable together with replay.
+    if config.trace_level == "storage":
+        raise ValueError(
+            "--trace-level storage: storage-level trace recording is "
+            "temporarily disabled while the StorageManager interface is being "
+            "frozen (LM-1321). Use --trace-level events to record the "
+            "cache-event stream."
+        )
 
     if config.token_trace_enabled and not config.enabled:
         raise ValueError(

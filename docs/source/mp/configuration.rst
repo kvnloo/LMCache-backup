@@ -1013,7 +1013,8 @@ logging, tracing).
      - *(none)*
      - Enable trace recording at the given level. ``storage`` records
        ``StorageManager`` public-API calls for offline replay via
-       ``lmcache trace``. ``events`` records the cache-event stream this
+       ``lmcache trace`` (temporarily disabled for LM-1321 and refused at
+       startup). ``events`` records the cache-event stream this
        server emits for the MP coordinator, with or without one
        configured. See :doc:`tracing_and_debugging`.
    * - ``--trace-output``
