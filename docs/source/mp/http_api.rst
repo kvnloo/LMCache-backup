@@ -979,6 +979,11 @@ configured L2 adapters, so there is no ``?adapter=`` selector.
    * - Field
      - Type
      - Description
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout registered for this model
+       and world size. If omitted, the server prefers the legacy registration,
+       then a single matching engine or engines with equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each ``{"chunk_hash_hex", "model_name", "kv_rank",
@@ -1025,12 +1030,13 @@ no ``request_id`` to poll:
 - ``400``: ``token_ids`` exceeds the per-request cap, ``cache_salt``
   violates its invariants, or ``keys`` disagree on model, world size,
   ``cache_salt`` or ``tags`` or pack no world size in ``kv_rank``.
+  Also returned when matching layouts conflict and neither a legacy
+  registration nor an explicit ``engine_id`` resolves the choice.
 - ``422``: request body fails field-level validation, supplies both or
   neither of ``keys`` / ``token_ids``, omits ``model_name`` or
   ``world_size`` in the tokens form, or carries more than 10,000 keys.
-- ``503``: engine not initialized, or no layout registered for
-  ``(model_name, world_size)`` — the model has not allocated KV cache on this
-  node yet (start vLLM first).
+- ``503``: engine not initialized or no layout matches the model, world size
+  and optional ``engine_id``.
 
 .. note::
 

@@ -68,7 +68,7 @@ status calls are quick and the client drives completion on demand.
 pin does. `named_chunks_of_keys` takes the model, world size (unpacked from
 `kv_rank`), salt and tags from the keys -- they must agree, or the request is
 a 400 -- and the coordinator's `PrefetchRequest` runs the same check, so a
-caller's mismatch is a 422 there rather than a relayed 502. It then rebuilds
+caller's mismatch is a 422 before dispatch. It then rebuilds
 one row per registered `(object group, kv rank)` from the distinct chunk
 hashes. So one key per chunk warms the whole chunk, and every row has the same
 length, which the `full` fetch needs. Every row gets no sliding window: the
@@ -87,8 +87,9 @@ loops) so request handlers can issue outbound calls.
 ## Failure modes
 
 - **Unknown `instance_id`** → 404 (synchronous, before any outbound call).
-- **Target unreachable / non-2xx submit** → 502 from the coordinator (the
-  caller learns the submit failed, unlike a fire-and-forget dispatch).
+- **Invalid submit** → the coordinator preserves the target's 400 and message,
+  including a request to specify `engine_id` for ambiguous layouts.
+- **Target unreachable or other submit error** → 502.
 - **Target has no layout for `(model_name, world_size)`** → the server returns
   503 (`Unavailable`), surfaced to the caller via the 502/proxy path.
 - **Client abandons polling** → the server's job lingers as a small handle

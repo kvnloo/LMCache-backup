@@ -18,8 +18,10 @@ from typing import Any
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
+    GroupedObjectKeys,
     ObjectKey,
     Tier,
+    ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.multiprocess.cache_control.errors import (
     InvalidRequest,
@@ -31,7 +33,7 @@ from lmcache.v1.multiprocess.cache_control.key_resolver import (
     lookup_ipc_key,
     named_chunks_of_keys,
 )
-from lmcache.v1.multiprocess.engine_context import PrefetchLayout
+from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 from lmcache.v1.multiprocess.warm_prefetch import (
     COMPLETED,
     UNKNOWN,
@@ -41,6 +43,19 @@ from lmcache.v1.multiprocess.warm_prefetch import (
 # Warm prefetch loads from L2 into L1; other directions are rejected.
 _SOURCE_TIER = Tier.L2
 _TARGET_TIER = Tier.L1
+
+
+def _prefetch_groups(
+    key: IPCCacheServerKey, entry: LayoutDescEntry, chunk_hashes: list[bytes]
+) -> list[GroupedObjectKeys]:
+    return ipc_key_to_grouped_object_keys(
+        key,
+        chunk_hashes,
+        list(range(entry.attn_desc.num_object_groups)),
+        entry.group_layout_descs or {},
+        entry.attn_desc,
+        entry.shard_replication_desc,
+    )
 
 
 class PrefetchService:
@@ -79,14 +94,12 @@ class PrefetchService:
         """
         _check_direction(source_tier, target_tier)
         try:
-            hasher, resolve_keys = self._resolve_layout(
-                lookup_ipc_key(model_name, world_size, cache_salt, tags=tags),
-                engine_id,
-            )
-            chunk_hashes = hash_token_ids(hasher, token_ids)
+            key = lookup_ipc_key(model_name, world_size, cache_salt, tags=tags)
+            entry = self._resolve_layout(key, engine_id)
+            chunk_hashes = hash_token_ids(entry.token_hasher, token_ids)
             if not chunk_hashes:
                 return {"chunks": 0, "status": "noop"}
-            key_groups = resolve_keys(chunk_hashes)
+            key_groups = _prefetch_groups(key, entry, chunk_hashes)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
         request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
@@ -101,6 +114,7 @@ class PrefetchService:
         keys: list[ObjectKey],
         source_tier: Tier,
         target_tier: Tier,
+        *,
         engine_id: str | None = None,
     ) -> dict[str, object]:
         """Submit a warm prefetch of the chunks ``keys`` name, from L2 into L1.
@@ -116,6 +130,7 @@ class PrefetchService:
                 must agree on model, world size, cache salt and tags.
             source_tier: Tier to load from (only ``l2``).
             target_tier: Tier to load into (only ``l1``).
+            engine_id: Optional engine whose layout to use.
 
         Returns:
             ``{"request_id", "chunks", "status": "submitted"}``.
@@ -129,16 +144,14 @@ class PrefetchService:
         _check_direction(source_tier, target_tier)
         try:
             chunks_to_warm = named_chunks_of_keys(keys)
-            _, resolve_keys = self._resolve_layout(
-                lookup_ipc_key(
-                    chunks_to_warm.model_name,
-                    chunks_to_warm.world_size,
-                    chunks_to_warm.cache_salt,
-                    tags=chunks_to_warm.tags,
-                ),
-                engine_id,
+            key = lookup_ipc_key(
+                chunks_to_warm.model_name,
+                chunks_to_warm.world_size,
+                chunks_to_warm.cache_salt,
+                tags=chunks_to_warm.tags,
             )
-            key_groups = resolve_keys(chunks_to_warm.chunk_hashes)
+            entry = self._resolve_layout(key, engine_id)
+            key_groups = _prefetch_groups(key, entry, chunks_to_warm.chunk_hashes)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
         # The named chunks need not be a contiguous prefix, so there is no
@@ -182,22 +195,16 @@ class PrefetchService:
 
     def _resolve_layout(
         self, key: IPCCacheServerKey, engine_id: str | None
-    ) -> PrefetchLayout:
-        registration = (
-            self._engine.context.layout_desc_registry.resolve_prefetch_layout(
-                key, engine_id
-            )
+    ) -> LayoutDescEntry:
+        registry = self._engine.context.layout_desc_registry
+        registration = registry.get_registration(
+            key.model_name, key.world_size, engine_id, reject_ambiguous=True
         )
-        if registration is None:
-            if engine_id is not None:
-                raise Unavailable(
-                    f"no matching layout registered for engine_id={engine_id!r} "
-                    f"model_name={key.model_name!r} world_size={key.world_size}"
-                )
+        if registration is None or not registration.group_layout_descs:
+            selector = f"engine_id={engine_id!r} " if engine_id is not None else ""
             raise Unavailable(
-                f"no layout registered for model_name={key.model_name!r} "
-                f"world_size={key.world_size}; the model has not allocated "
-                f"KV cache on this node yet"
+                f"no layout registered for {selector}"
+                f"model_name={key.model_name!r} world_size={key.world_size}"
             )
         return registration
 

@@ -58,20 +58,12 @@ def _prefetch_body(
     }
 
 
-def _mock_mp_server(
-    expected_tags: dict[str, str] | None = None, engine_id: str | None = None
-) -> httpx.AsyncClient:
+def _mock_mp_server(expected_body: dict) -> httpx.AsyncClient:
     """An outbound client that emulates the target MP server's prefetch API."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/cache/prefetches":
-            body = json.loads(request.content)
-            if expected_tags is not None:
-                assert body["tags"] == expected_tags
-            if engine_id is None:
-                assert "engine_id" not in body
-            else:
-                assert body["engine_id"] == engine_id
+            assert json.loads(request.content) == expected_body
             return httpx.Response(
                 202, json={"request_id": "abc", "chunks": 2, "status": "submitted"}
             )
@@ -124,12 +116,11 @@ def test_prefetch_submit_then_status_proxy(engine_id):
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         # Replace the lifespan's real outbound client with a mock MP server.
-        tags = {"adapter": "A"}
-        client.app.state.outbound_client = _mock_mp_server(tags, engine_id)
-        body = _prefetch_body("mp-1", tags=tags)
+        body = _prefetch_body("mp-1", tags={"adapter": "A"})
         if engine_id is not None:
             body["engine_id"] = engine_id
-
+        expected = {k: v for k, v in body.items() if k != "instance_id"}
+        client.app.state.outbound_client = _mock_mp_server(expected)
         resp = client.post("/cache/prefetches", json=body)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
@@ -151,37 +142,19 @@ def test_prefetch_submit_then_status_proxy(engine_id):
 @pytest.mark.parametrize("engine_id", [None, "replica-b"])
 def test_prefetch_by_keys_preserves_the_keys_form(engine_id):
     """Forwarding empty token fields could make an older server answer noop."""
-    forwarded: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        forwarded.append(json.loads(request.content))
-        return httpx.Response(
-            202, json={"request_id": "abc", "chunks": 1, "status": "submitted"}
-        )
-
     with _pin_client() as client:
         client.post(
             "/instances",
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
-        )
-        client.app.state.outbound_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler)
         )
         key = _wire_key(_resolve(client.app.state.ctx)[1])
 
         body: dict = {"keys": [key]}
         if engine_id is not None:
             body["engine_id"] = engine_id
+        client.app.state.outbound_client = _mock_mp_server(body)
         resp = client.post("/cache/prefetches", json={"instance_id": "mp-1", **body})
-
         assert resp.status_code == 200, resp.text
-        assert resp.json() == {
-            "instance_id": "mp-1",
-            "request_id": "abc",
-            "chunks": 1,
-            "status": "submitted",
-        }
-        assert forwarded == [body]
 
 
 @pytest.mark.parametrize(

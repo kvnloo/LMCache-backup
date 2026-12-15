@@ -1227,6 +1227,11 @@ Supply exactly one of ``keys`` / ``token_ids``.
    * - ``instance_id``
      - string
      - Target MP server; must be registered.
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout registered for this model
+       and world size. If omitted, the server prefers the legacy registration,
+       then a single matching engine or engines with equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each key, in the wire form ``GET /directory/keys`` returns,
@@ -1276,7 +1281,10 @@ submitted to warm (keys form: the distinct chunks the keys name).
 
 - ``200``: submitted (or a ``noop`` as above).
 - ``404``: unknown ``instance_id`` (not registered).
-- ``502``: the target server was unreachable or rejected the submit.
+- ``400``: the target rejected the request as invalid. If matching layouts
+  conflict and there is no legacy registration, specify ``engine_id``.
+- ``502``: the target was unreachable or returned another error, including
+  an unknown or mismatched ``engine_id``.
 - ``422``: request body fails field-level validation, supplies both or neither
   of ``keys`` / ``token_ids``, omits ``model_name`` or ``world_size`` in the
   tokens form, carries more than 10,000 keys, or has keys that disagree on

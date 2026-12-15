@@ -525,10 +525,7 @@ def _prefetch_body(
 
 class TestPrefetchEndpoint:
     @pytest.mark.parametrize("by_keys", [False, True], ids=["tokens", "keys"])
-    @pytest.mark.parametrize("reregister", [False, True])
-    def test_prefetch_selects_the_explicit_engine(
-        self, monkeypatch, by_keys, reregister
-    ):
+    def test_prefetch_uses_one_engine_snapshot(self, monkeypatch, by_keys):
         ctx = _ctx(layout=None)
         registry = ctx.layout_desc_registry
         legacy = MemoryLayoutDesc([torch.Size([4])], [torch.float16])
@@ -536,19 +533,15 @@ class TestPrefetchEndpoint:
         registry.register("m", 2, legacy, 4, "blake3")
         registry.register("m", 2, selected, 8, "blake3", engine_id="replica-b")
         client = TestClient(_make_prefetch_app(ctx))
-        if reregister:
-            resolve = registry.resolve_prefetch_layout
+        resolve = registry.get_registration
 
-            def replace_after_resolve(key, engine_id=None):
-                snapshot = resolve(key, engine_id)
-                registry.unregister("m", 2, "replica-b")
-                registry.register("m", 2, legacy, 4, "blake3", engine_id="replica-b")
-                return snapshot
+        def replace_after_resolve(*args, **kwargs):
+            snapshot = resolve(*args, **kwargs)
+            registry.unregister("m", 2, "replica-b")
+            registry.register("m", 2, legacy, 4, "blake3", engine_id="replica-b")
+            return snapshot
 
-            monkeypatch.setattr(
-                registry, "resolve_prefetch_layout", replace_after_resolve
-            )
-
+        monkeypatch.setattr(registry, "get_registration", replace_after_resolve)
         body: dict
         if by_keys:
             key = ObjectKey(
@@ -567,11 +560,6 @@ class TestPrefetchEndpoint:
         assert response.json()["chunks"] == 1
         (call,) = ctx.storage_manager.submit_calls
         assert call["layouts"] == [selected, selected]
-        response = client.post(
-            "/cache/prefetches", json={**body, "engine_id": "unknown"}
-        )
-        assert response.status_code == 503, response.text
-        assert ctx.storage_manager.submit_calls == [call]
 
     @pytest.mark.parametrize(
         "registrations, chunks",
@@ -599,11 +587,13 @@ class TestPrefetchEndpoint:
             assert resp.status_code == 202
             assert resp.json()["chunks"] == chunks
 
-    @pytest.mark.parametrize("model, size", [("other", 2), ("m", 1)])
-    def test_mismatched_engine_never_falls_back_to_legacy(self, model, size):
+    @pytest.mark.parametrize(
+        "engine, model, size", [("b", "m", 2), ("a", "other", 2), ("a", "m", 1)]
+    )
+    def test_invalid_engine_never_falls_back_to_legacy(self, engine, model, size):
         ctx = _ctx(layout=object())
         ctx.layout_desc_registry.register(
-            model, size, MemoryLayoutDesc([], []), 4, "blake3", engine_id="a"
+            model, size, MemoryLayoutDesc([], []), 4, "blake3", engine_id=engine
         )
         client = TestClient(_make_prefetch_app(ctx))
         body = {**_prefetch_body([1, 2, 3, 4]), "engine_id": "a"}
