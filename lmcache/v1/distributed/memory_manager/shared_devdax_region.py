@@ -31,12 +31,15 @@ class SharedDevDaxRegion:
     ownership and cleanup. The caller must drain copies before closing it.
     """
 
-    def __init__(self, config: L1MemoryManagerConfig, contract: RegionContract) -> None:
+    def __init__(
+        self, config: L1MemoryManagerConfig, contract: RegionContract | None = None
+    ) -> None:
         """Map the region at the configured device offset and GPU-register it.
 
         Args:
             config: Supplies ``devdax_path`` and ``devdax_offset_in_bytes``.
-            contract: Supplies the region's capacity and extent alignment.
+            contract: Supplies the region's capacity and extent alignment;
+                None takes the config's, for a CXL peer's slab.
 
         Raises:
             ValueError: If ``devdax_path`` is not configured.
@@ -48,8 +51,8 @@ class SharedDevDaxRegion:
             raise ValueError("SharedDevDaxRegion requires devdax_path")
         self._path = config.devdax_path
         self._offset = config.devdax_offset_in_bytes
-        self._capacity = contract.capacity_bytes
-        self._alignment = contract.alignment_bytes
+        self._capacity = contract.capacity_bytes if contract else config.size_in_bytes
+        self._alignment = contract.alignment_bytes if contract else config.align_bytes
         self._fd, self._mmap, self._mmap_buffer, self._buffer = (
             DevDaxMemoryAllocator.open_devdax_mapping(
                 self._path, self._capacity, self._offset

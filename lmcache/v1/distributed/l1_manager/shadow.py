@@ -172,8 +172,10 @@ class ShadowL1Manager(BaseL1Manager):
         A key already resident keeps its view, read-locked for this request
         too; the view adopts the placeholder's lease when both are views of
         the same bytes, and the other lease goes back with the discarded
-        placeholder. A lease that ends from here on makes the view
-        ``KEY_NOT_READABLE`` to ``unsafe_read``.
+        placeholder. A resident view that stays unreadable, because its
+        borrower closed or its lease on other bytes ended, is replaced by the
+        fresh one, which takes over its read locks. A lease that ends from
+        here on makes the view ``KEY_NOT_READABLE`` to ``unsafe_read``.
         """
         for key in keys:
             staged = self._get_staging(key, tag)
@@ -182,10 +184,18 @@ class ShadowL1Manager(BaseL1Manager):
                 continue
             obj = cast(BorrowedMemoryObj, staged.memory_obj)
             resident = cast(BorrowedMemoryObj, entry.memory_obj)
-            if obj.is_bound and resident.same_bytes(obj):
+            if resident.valid and resident.same_bytes(obj):
                 older = resident.lease
                 resident.replace_lease(obj.lease)
                 obj.replace_lease(older)
+            elif (
+                obj.is_bound
+                and not resident.is_valid()
+                and staged.write_lock.is_locked()
+            ):
+                obj.supersede(resident)
+                staged.read_lock = entry.read_lock
+                del self._objects[key]
         return super().finish_write_and_reserve_read(keys, read_locks, tag)
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
