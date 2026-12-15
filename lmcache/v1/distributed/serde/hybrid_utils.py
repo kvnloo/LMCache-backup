@@ -300,13 +300,16 @@ def deserialize_recurrent_state(src: MemoryObj, dst: MemoryObj) -> None:
 
     The payload encoding is read from the frame header, so verbatim and INT8
     SSM entries both decode regardless of the reader's ``mamba_int8`` setting.
+    Only ``src``'s logical bytes (``src.get_size()``) are read: its
+    allocation may extend past them with stale bytes, which must never pad
+    out a truncated payload.
 
     Raises:
         ValueError: ``src`` is not a current-version frame (legacy entry),
-            uses an unknown encoding, does not match ``dst``'s layout, or is
-            too small. ``dst`` is untouched.
+            uses an unknown encoding, does not match ``dst``'s layout, or its
+            logical bytes are too few for ``dst``. ``dst`` is untouched.
     """
-    src_bytes = _raw_uint8_view(src, logical_only=False)
+    src_bytes = _raw_uint8_view(src, logical_only=True)
     dst_bytes = _raw_uint8_view(dst, logical_only=True)
     encoding = _read_frame_encoding(src_bytes)
     hdr = RECURRENT_STATE_FRAME_HEADER_NBYTES
