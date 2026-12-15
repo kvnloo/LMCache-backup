@@ -276,7 +276,7 @@ class BaseL1Manager(L1ManagerInterface):
                     "lmcache.l1_manager",
                     "lmcache_mp.l1_quarantined_bytes",
                     (
-                        "Bytes held by quarantined L1 staging objects withheld "
+                        "Bytes held by quarantined L1 objects withheld "
                         "from the allocator until close"
                     ),
                     lambda: BaseL1Manager._observations(_l1_quarantined_bytes_or_zero),
@@ -478,7 +478,7 @@ class BaseL1Manager(L1ManagerInterface):
             successful_keys.append(key)
 
         freed_meta = [self._object_meta(obj) for obj in need_to_free]
-        self._memory_manager.free(need_to_free)
+        self._free_resident(need_to_free_keys, need_to_free)
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_read_finished(successful_keys)
@@ -932,7 +932,7 @@ class BaseL1Manager(L1ManagerInterface):
             all_keys = list(self._objects.keys())
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
-            self._memory_manager.free(all_memory_objs)
+            self._free_resident(all_keys, all_memory_objs)
             self._objects.clear()
             self._prefetch_locked.clear()
             for listener in self._registered_listeners:
@@ -1049,12 +1049,12 @@ class BaseL1Manager(L1ManagerInterface):
 
     @l1_mgr_synchronized
     def get_quarantined_memory_usage(self) -> int:
-        """Get the bytes held by quarantined staging objects.
+        """Get the bytes held by quarantined staging and evicted objects.
 
         Returns:
-            The total size in bytes of pinned staging objects withheld from the
-            allocator until :meth:`close` because an underlying transfer may
-            still be writing into them.
+            The total size in bytes of pinned objects withheld from the
+            allocator until :meth:`close` because a transfer may still
+            be reading or writing them.
 
         Note:
             The value is part of :meth:`get_memory_usage`'s used bytes, not
@@ -1301,6 +1301,15 @@ class BaseL1Manager(L1ManagerInterface):
         staged.write_lock.unlock()
         return L1Error.SUCCESS, self._pop_staging(key, tag)
 
+    def _free_resident(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> None:
+        """An undrained outbound transfer can outlive its source's read lock."""
+        freed: list[MemoryObj] = []
+        for key, obj in zip(keys, objects, strict=True):
+            self._discard_or_quarantine_staging(
+                key, "resident", obj, freed, log_discard=False
+            )
+        self._memory_manager.free(freed)
+
     def _discard_or_quarantine_staging(
         self,
         key: ObjectKey,
@@ -1310,7 +1319,7 @@ class BaseL1Manager(L1ManagerInterface):
         *,
         log_discard: bool = True,
     ) -> None:
-        """Queue an unpinned staging object for free, or quarantine a pinned one."""
+        """Queue an unpinned object for free, or quarantine a pinned one."""
         try:
             is_pinned = memory_obj.is_pinned is True
         except NotImplementedError:
@@ -1320,7 +1329,7 @@ class BaseL1Manager(L1ManagerInterface):
             self._quarantined_objects.append(memory_obj)
             self._quarantined_bytes += obj_bytes
             logger.error(
-                "L1Manager: keeping pinned staging object for key %s (tag %r, "
+                "L1Manager: keeping pinned object for key %s (tag %r, "
                 "%d bytes) out of allocator due to undrained transfer "
                 "(total quarantined: %d object(s), %d bytes)",
                 key,
@@ -1407,7 +1416,7 @@ class BaseL1Manager(L1ManagerInterface):
         """Free ``objs`` and report ``keys`` as deleted to listeners and
         the event bus."""
         freed_meta = [self._object_meta(obj) for obj in objs]
-        self._memory_manager.free(objs)
+        self._free_resident(keys, objs)
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_deleted_by_manager(keys)
