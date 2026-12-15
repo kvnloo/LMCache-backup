@@ -14,6 +14,7 @@ from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
 )
+from lmcache.v1.platform import current_device_spec
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
     mlock_on_fault,
@@ -56,6 +57,23 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
     Returns:
         MemoryAllocatorInterface: An instance of a memory allocator.
     """
+    # Resolve the allocation mode before constructing the allocator. The
+    # probe can flip use_lazy to False; the original selection below stays
+    # unchanged so the lazy and eager paths keep their upstream structure.
+    if config.use_lazy:
+        probe_scope = getattr(
+            current_device_spec._get_pin_backend(),
+            "host_registration_is_process_wide",
+            None,
+        )
+        if probe_scope is not None and not probe_scope():
+            logger.warning(
+                "Lazy L1 host registration is not visible to all devices on "
+                "this driver; falling back to the eager L1 allocator "
+                "(--no-l1-use-lazy)."
+            )
+            config.use_lazy = False
+
     if config.use_lazy:
         logger.debug(
             "use lazy memory allocator, init size is %d bytes, "

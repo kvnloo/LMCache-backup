@@ -7,6 +7,7 @@ from typing import Protocol, cast
 import ctypes
 import ctypes.util
 import glob
+import mmap
 import os
 import threading
 
@@ -47,6 +48,10 @@ class _AclRuntime(Protocol):
         """Unregister one host range; return the AscendCL status code."""
         ...
 
+    def host_get_device_pointer(self, ptr: int) -> tuple[int, int]:
+        """Return ``(dev_ptr, ret_code)`` for a registered host range."""
+        ...
+
 
 class _LibascendclRuntime(_AclRuntime):
     """Adapter giving a ctypes-loaded ``libascendcl`` the ``acl.rt`` shape."""
@@ -69,6 +74,14 @@ class _LibascendclRuntime(_AclRuntime):
     def host_unregister(self, ptr: int) -> int:
         """Call ``aclrtHostUnregister``; return the AscendCL status code."""
         return self._lib.aclrtHostUnregister(ctypes.c_void_p(ptr))
+
+    def host_get_device_pointer(self, ptr: int) -> tuple[int, int]:
+        """Call ``aclrtHostGetDevicePointer`` for the current context."""
+        dev_ptr = ctypes.c_void_p(0)
+        ret = self._lib.aclrtHostGetDevicePointer(
+            ctypes.c_void_p(ptr), ctypes.byref(dev_ptr), ctypes.c_uint32(0)
+        )
+        return dev_ptr.value or 0, ret
 
 
 def _load_acl_rt() -> _AclRuntime | None:
@@ -134,6 +147,17 @@ def _bind_libascendcl(paths: list[str]) -> ctypes.CDLL | None:
             ]
             lib.aclrtHostUnregister.restype = ctypes.c_int32
             lib.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
+            # DVA queries are optional. Older CANN libraries may not export
+            # this symbol, and host pinning remains usable without the probe.
+            try:
+                lib.aclrtHostGetDevicePointer.restype = ctypes.c_int32
+                lib.aclrtHostGetDevicePointer.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.c_uint32,
+                ]
+            except AttributeError:
+                pass
             logger.info("NpuPinMemoryBackend: loaded libascendcl from %s", path)
             return lib
         except (OSError, AttributeError):
@@ -214,6 +238,10 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         """
         self._registered_bases: dict[int, int] = {}
         self._tls = threading.local()
+        self._query_rt: _AclRuntime | None = None
+        # None until probed; then True for process-wide registration and
+        # False for registrations scoped to the creating ACL context.
+        self._registration_scope: bool | None = None
         if _torch_npu_available():
             self._rt: _AclRuntime | None = _load_acl_rt() or _load_libascendcl()
         else:
@@ -340,6 +368,86 @@ class NpuPinMemoryBackend(PinMemoryBackend):
             return False
         del self._registered_bases[ptr]
         return True
+
+    def get_device_ptr(self, ptr: int) -> int | None:
+        """Return the device address of a pinned range in this context."""
+        if self._query_rt is None:
+            self._query_rt = _load_libascendcl()
+        if self._query_rt is None:
+            return None
+        dev_ptr, ret = self._query_rt.host_get_device_pointer(ptr)
+        return dev_ptr if ret == _ACL_SUCCESS and dev_ptr else None
+
+    def host_registration_is_process_wide(self) -> bool:
+        """Probe whether a host registration is visible to other devices.
+
+        Ascend drivers either publish host registrations process-wide or scope
+        them to the ACL context that created them. Register a small anonymous
+        mapping in the current context, query its device address from another
+        visible device, then unregister it.
+
+        Returns:
+            True when the registration is visible from another device. False
+            when this driver is context-scoped or the probe cannot establish
+            visibility.
+        """
+        if self._registration_scope is not None:
+            return self._registration_scope
+
+        previous = None
+        npu = None
+        probe = None
+        addr = 0
+        size = 2 << 20
+        try:
+            # Third Party
+            import torch
+
+            npu = getattr(torch, "npu", None)
+            if npu is None or npu.device_count() <= 1:
+                self._registration_scope = True
+                return True
+
+            previous = npu.current_device()
+            probe = mmap.mmap(-1, size)
+            probe[:] = b"\x00" * size
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(probe))
+            if not self.pin_memory(addr, size, 2):
+                logger.warning(
+                    "NpuPinMemoryBackend: cannot probe host registration "
+                    "scope; falling back to eager L1"
+                )
+                self._registration_scope = False
+                return False
+
+            other = 0 if previous != 0 else 1
+            npu.set_device(other)
+            visible = self.get_device_ptr(addr) is not None
+            self._registration_scope = visible
+            return visible
+        except Exception as exc:
+            logger.warning(
+                "NpuPinMemoryBackend: host registration scope probe failed: "
+                "%r; falling back to eager L1",
+                exc,
+            )
+            self._registration_scope = False
+            return False
+        finally:
+            if npu is not None and previous is not None:
+                try:
+                    npu.set_device(previous)
+                except Exception as exc:
+                    logger.warning(
+                        "NpuPinMemoryBackend: failed to restore npu:%s after "
+                        "host registration probing: %r",
+                        previous,
+                        exc,
+                    )
+            if addr:
+                self.unpin_memory(addr)
+            if probe is not None:
+                probe.close()
 
     @property
     def is_pin_supported(self) -> bool:
