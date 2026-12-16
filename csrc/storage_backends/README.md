@@ -66,6 +66,16 @@ Example: a key whose file `stat()` fails (for instance with `ELOOP`) makes the
 FS connector's existence check throw; EXISTS reports that key as `0` and
 still answers the other keys.
 
+The next key, and the next tile, run on the same worker connection, so a
+`do_single_*` that throws must leave that connection usable. A connector that
+speaks a stream protocol must not leave part of a reply unread: the next
+command would read it as its own reply and could report another key's hit.
+The Redis connector reads an unexpected reply up to its first CRLF. When that
+completes the reply (an error such as `-WRONGTYPE ...`, or `$-1` for a missing
+key), it keeps the connection. Otherwise (a multi-line reply, a size mismatch,
+or a socket error), it closes the connection, and the next command reconnects
+and authenticates again.
+
 ## Files
 
 | File | Purpose |
