@@ -194,6 +194,7 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 assert engine_id == f"sglang-{connector.instance_id}"
                 assert heartbeat.register_recover_callback.call_args.args[0]()
                 assert transfer.register.call_args.kwargs["engine_id"] == engine_id
+            reduces_per_sync = 2 if parallel_axis == "tp_pp" else 1
             for request_id, local_hit_tokens in (
                 ("covered", 16),
                 ("mixed", 16 - 4 * rank),
@@ -214,9 +215,38 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 else:
                     client.lookup.assert_not_called()
                 # Submission only shares the leader's status once per axis.
-                assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
+                assert reduce.call_count == reduces_per_sync
+                # Active-session store skips the session-sync collective.
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as s_red:
+                    assert (
+                        connector.submit_store(
+                            request_id,
+                            list(range(24)),
+                            [torch.arange(4, 12), torch.arange(4, 12)],
+                            device_indices_start=16,
+                            cache_salt="",
+                        )
+                        is not None
+                    )
+                assert s_red.call_count == reduces_per_sync
                 connector.finish_request(request_id)
                 client.lookup.reset_mock()
+
+            # Inactive first store runs 2 syncs; continuation store runs 1.
+            for start, expected_syncs in ((0, 2), (8, 1)):
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as s_red:
+                    assert (
+                        connector.submit_store(
+                            "store-only",
+                            list(range(start + 8)),
+                            [torch.arange(4, 12), torch.arange(4, 12)],
+                            device_indices_start=start,
+                            cache_salt="",
+                        )
+                        is not None
+                    )
+                assert s_red.call_count == expected_syncs * reduces_per_sync
+            connector.finish_request("store-only")
     finally:
         dist.destroy_process_group()
 
@@ -1092,8 +1122,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._lookups = {}
         self.connector._active_sessions = set()
         self.connector._lookup_leader = True
-        self.connector._req_client = Mock()
-        self.connector._req_client.lookup.return_value = _Future(False)
+        req_client = Mock()
+        req_client.lookup.return_value = _Future(False)
+        self.connector._req_client = req_client
         self.connector._create_key = Mock(return_value=object())
         self.connector._sync_success = lambda success: success
 
@@ -1105,6 +1136,11 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         )
 
         self.assertIn("lookup-request", self.connector._active_sessions)
+        req_client.end_session.side_effect = RuntimeError("rpc failed")
+        with self.assertRaisesRegex(RuntimeError, "rpc failed"):
+            self.connector.end_session("lookup-request")
+        self.connector.end_session("lookup-request")
+        req_client.end_session.assert_called_once_with("lookup-request")
 
     def test_lookup_carries_sglang_prefix_hit_hint(self):
         self.connector.chunk_size = 4
@@ -1182,12 +1218,13 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
     def test_poll_lookup_uses_short_lived_status_queries(self):
         self.connector.chunk_size = 4
         self.connector._lookup_leader = True
-        self.connector._req_client = Mock()
+        req_client = Mock()
+        self.connector._req_client = req_client
         self.connector._sync_leader_int = lambda value: value
         self.connector._store_submitted_tokens = {}
         pending_query = _ResultFuture(False, None)
-        completed_query = _ResultFuture(True, 12)
-        self.connector._req_client.query_prefetch_status.side_effect = [
+        completed_query = _ResultFuture(False, 12)
+        req_client.query_prefetch_status.side_effect = [
             pending_query,
             completed_query,
         ]
@@ -1203,19 +1240,21 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         # not be duplicated by subsequent scheduler polls.
         self.assertIsNone(self.connector.poll_lookup(operation))
         self.assertIsNone(self.connector.poll_lookup(operation))
-        self.assertEqual(self.connector._req_client.query_prefetch_status.call_count, 1)
+        self.assertEqual(req_client.query_prefetch_status.call_count, 1)
 
-        # A None response means prefetch is still running. The following
-        # scheduler pass issues a fresh query, which returns the final hit.
+        # A None response means prefetch is still running. The same poll
+        # immediately issues the next query so it overlaps with the next step
+        # without duplicating while that query is in flight.
         pending_query.ready = True
         self.assertIsNone(self.connector.poll_lookup(operation))
+        self.assertEqual(req_client.query_prefetch_status.call_count, 2)
         self.assertIsNone(self.connector.poll_lookup(operation))
-        self.assertEqual(self.connector.poll_lookup(operation), 12)
+        self.assertEqual(req_client.query_prefetch_status.call_count, 2)
 
-        self.assertEqual(self.connector._req_client.query_prefetch_status.call_count, 2)
-        self.connector._req_client.query_prefetch_status.assert_called_with(
-            "lookup-request"
-        )
+        completed_query.ready = True
+        self.assertEqual(self.connector.poll_lookup(operation), 12)
+        self.assertEqual(req_client.query_prefetch_status.call_count, 2)
+        req_client.query_prefetch_status.assert_called_with("lookup-request")
         self.assertTrue(operation.locks_held)
         self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 12)
 

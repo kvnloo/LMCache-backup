@@ -910,13 +910,21 @@ class UnifiedLMCacheMPConnector:
                     result = -1
                 else:
                     matched_tokens = operation.completion_future.result(timeout=0)
-                    # QUERY_PREFETCH_STATUS returns None while the server-side
-                    # prefetch is still running. Retire this short-lived query
-                    # future so a later scheduler pass submits another poll;
-                    # unlike WAIT_PREFETCH_STATUS, no server worker remains
-                    # blocked for the lifetime of the prefetch operation.
                     operation.completion_future = None
-                    result = -1 if matched_tokens is None else int(matched_tokens)
+                    if matched_tokens is None:
+                        # QUERY_PREFETCH_STATUS returns None while the
+                        # server-side prefetch is still running. Immediately
+                        # submit the next short-lived query in this same poll
+                        # so it overlaps with the next scheduler pass instead
+                        # of leaving an idle step with no query in flight;
+                        # unlike WAIT_PREFETCH_STATUS, no server worker remains
+                        # blocked for the lifetime of the prefetch operation.
+                        operation.completion_future = (
+                            self._req_client.query_prefetch_status(operation.request_id)
+                        )
+                        result = -1
+                    else:
+                        result = int(matched_tokens)
             except Exception:
                 logger.exception(
                     "LMCache lookup completion failed for %s", operation.request_id
@@ -1390,8 +1398,11 @@ class UnifiedLMCacheMPConnector:
         # STORE also creates a server-side Session via resolve_obj_keys().
         # Track it only after an RPC was actually submitted. MAX is required:
         # one successful TP/PP worker is enough for the shared Session to exist.
-        if self._sync_leader_int(int(submitted)) > 0:
-            self._active_sessions.add(request_id)
+        # Skip the extra collective when every rank already tracks the session
+        # in lockstep from an earlier lookup or store.
+        if request_id not in self._active_sessions:
+            if self._sync_leader_int(int(submitted)) > 0:
+                self._active_sessions.add(request_id)
         if event is not None:
             future.retain_reference(event)
         self._store_submitted_tokens[request_id] = aligned_end
@@ -1470,10 +1481,12 @@ class UnifiedLMCacheMPConnector:
         # which no LOOKUP RPC was sent. Only _active_sessions proves that a
         # LOOKUP or STORE reached the server and requires END_SESSION.
         was_active = request_id in self._active_sessions
+        # Discard before the leader-only RPC so a leader submission failure
+        # cannot break _active_sessions rank-lockstep symmetry.
+        self._active_sessions.discard(request_id)
         self._lookups.pop(request_id, None)
         if was_active and self.is_lookup_leader:
             self._track_control_future(self._req_client.end_session(request_id))
-        self._active_sessions.discard(request_id)
 
     def finish_request(self, request_id: str) -> None:
         self.end_session(request_id)

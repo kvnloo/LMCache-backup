@@ -300,7 +300,9 @@ A lookup operation contains two futures:
 - a **completion future**, representing one `QUERY_PREFETCH_STATUS` request.
 
 `check_prefetch_progress()` polls without issuing a duplicate status query
-while a previous query is still outstanding. When prefetch finishes, SGLang
+while a previous query is still outstanding; when a status query returns `None`
+because prefetch is still running, the same poll submits the next short-lived
+query so it overlaps with the next scheduler step. When prefetch finishes, SGLang
 repeats its local match because another request may have inserted or evicted the
 same prefix during the wait. Retrieve begins at the shortest locally available
 boundary shared by all ranks.
