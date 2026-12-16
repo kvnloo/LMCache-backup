@@ -8,10 +8,21 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace lmcache {
 namespace connector {
+
+// Redis sent a complete reply other than the expected one (for example an
+// error line). The reply was read to its end, so the connection is still in
+// sync and the next command can reuse it.
+class RedisReplyError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 // a TCP session (one per thread) implementing RESP2
 /*
@@ -51,6 +62,9 @@ struct WorkerConn {
   static constexpr std::string_view exists_zero = ":0\r\n";
   static constexpr size_t exists_response_len = exists_one.size();
 
+  // GET reply for a missing key
+  static constexpr std::string_view null_bulk = "$-1\r\n";
+
   WorkerConn()
       : get_prefix("*2\r\n$3\r\nGET\r\n"),
         set_prefix("*3\r\n$3\r\nSET\r\n"),
@@ -76,16 +90,20 @@ struct WorkerConn {
     size_header_buf.reserve(32);
   }
 
-  ~WorkerConn() {
-    if (fd >= 0) ::close(fd);
-  }
+  ~WorkerConn() { close_socket(); }
 
-  void connect(const std::string& host, int port);
+  // `stopping` is polled while the connection is being established; when it
+  // turns true the attempt is abandoned with a runtime_error.
+  void connect(const std::string& host, int port,
+               const std::function<bool()>& stopping = {});
+  void close_socket();
   void authenticate_if_needed();
   void send_all(const void* data, size_t len);
   void send_multipart(const std::vector<std::pair<const void*, size_t>>& parts);
   void recv_exactly(void* buf, size_t len);
-  std::string recv_line();
+  // Reads the rest of a reply line whose first bytes, `prefix`, were already
+  // received. Returns the whole line including its trailing CRLF.
+  std::string recv_line(std::string_view prefix = {});
   const std::string& make_key_header(const std::string& key);
   const std::string& make_size_header(size_t batch_chunk_num_bytes);
 };
@@ -107,6 +125,11 @@ class RedisConnector : public ConnectorBase<WorkerConn> {
   void shutdown_connections() override;
 
  private:
+  void open_connection(WorkerConn& conn);
+  void reset_connection(WorkerConn& conn);
+  template <typename Fn>
+  auto run_command(WorkerConn& conn, Fn&& fn) -> decltype(fn());
+
   std::string host_;
   int port_;
   std::string username_;

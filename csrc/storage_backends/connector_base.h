@@ -41,6 +41,10 @@ optionally override do_single_delete() to support eviction (default returns
 false for all keys), or do_single_delete_result() when the backend can tell
 an absent key from a failed delete.
 
+the default do_batch_* loops keep using the connection after a do_single_*
+throws, so a throwing call must leave it usable for the next key (see the
+error handling section of README.md).
+
 see the RedisConnector (csrc/redis/) implementing the RESP2 protocol over TCP
 for an example
 */
