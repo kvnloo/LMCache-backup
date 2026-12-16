@@ -4,6 +4,8 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
+from collections.abc import Iterator
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 # Third Party
@@ -27,6 +29,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l2_adapters.cxl_peer_l2_adapter import DevDaxSlab
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
@@ -853,3 +856,149 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 
     ctx.storage_manager.add_l2_adapter.assert_not_called()
     assert controller.report_status()["p2p_peers"] == []
+
+
+def test_restarted_cxl_owner_replaces_its_adapter_once_removal_succeeds() -> None:
+    """A restarted owner registers a new slab session, which replaces its
+    adapter. While the old one refuses to close, the peer is not connected
+    and gets no second adapter."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+    ctx.storage_manager.delete_l2_adapter.side_effect = [RuntimeError("leased"), None]
+
+    for session, adapters_added, connected in (
+        ("1", 1, ["peerA"]),
+        ("2", 1, []),
+        ("2", 2, ["peerA"]),
+    ):
+        peer = _peer("peerA")
+        peer.slab = DevDaxSlab("pool", 0, 8, 8, 300, session)
+        controller._apply_state(_P2PState.REGISTERED, {"peerA": peer})
+        assert ctx.storage_manager.add_l2_adapter.call_count == adapters_added
+        assert controller.report_status()["p2p_peers"] == connected
+
+    deleted = [c.args[0] for c in ctx.storage_manager.delete_l2_adapter.call_args_list]
+    assert deleted == [7, 7]
+
+
+def test_peer_back_unchanged_after_a_refused_removal_reconnects() -> None:
+    """A refused removal has already detached the adapter, so it is retried
+    even when the peer comes back unchanged, and counted only once done."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+    ctx.storage_manager.delete_l2_adapter.side_effect = [
+        RuntimeError("leased"),
+        BufferError("tensor held"),
+        None,
+    ]
+    upstream = {"peerA": _peer("peerA")}
+
+    controller._apply_state(_P2PState.REGISTERED, upstream)
+    for _ in range(_MAX_MISSES + 1):
+        summary = controller._apply_state(_P2PState.DISCONNECTED, {})
+    assert "removed=0" in summary.message
+    assert controller.report_status()["p2p_peers"] == []
+
+    controller._apply_state(_P2PState.REGISTERED, upstream)
+    ctx.storage_manager.add_l2_adapter.assert_called_once()
+    summary = controller._apply_state(_P2PState.REGISTERED, upstream)
+    assert "added=1 removed=1" in summary.message
+    assert controller.report_status()["p2p_peers"] == ["peerA"]
+
+
+@pytest.fixture
+def cxl_controller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[P2PController, MagicMock]]:
+    """A controller in load mode cxl whose slab is bytes 0 to 100 of the pool,
+    and its context."""
+    monkeypatch.setattr(
+        p2p_controller, "create_periodic_thread", lambda **_: MagicMock()
+    )
+    ctx = MagicMock()
+    l1 = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    l1.l1_manager_id = 3
+    l1.config.read_ttl_seconds = 300
+    l1.config.memory_config.devdax_offset_in_bytes = 0
+    l1.get_l1_memory_desc.return_value = SimpleNamespace(
+        ptr=1000, size=100, align_bytes=10
+    )
+    controller = P2PController(
+        ctx,
+        P2PConfig(load_mode="cxl", cxl_pool_id="pool"),
+        CoordinatorConfig(url="http://coordinator"),
+        instance_id="self",
+    )
+    yield controller, ctx
+    controller.close()
+
+
+def test_overlapping_cxl_servers_are_borrowed_from_by_nobody(
+    cxl_controller: tuple[P2PController, MagicMock],
+) -> None:
+    """Servers whose slabs overlap overwrite each other, so this server
+    borrows from neither, even though its own slab is clear of them. One
+    already connected goes at the same poll. An owner restarted under a new
+    id is such a pair until its old registration is gone."""
+    controller, ctx = cxl_controller
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+    client = MagicMock()
+    controller._http_client = client
+
+    def entry(name: str, offset: int) -> dict:
+        slab = DevDaxSlab("pool", offset, 100, 10, 300, f"session-{name}")
+        return {**_entry(name, ""), "metadata": slab.to_metadata()}
+
+    me, old, new = entry("self", 0), entry("old", 200), entry("new", 200)
+    for listed, connected in (
+        ([me, old, entry("on-self", 50)], ["old"]),
+        ([me, old, new], []),
+        ([me, new], ["new"]),
+    ):
+        client.get.return_value = _instances_response(listed)
+        controller._poll_cycle()
+        assert controller.report_status()["p2p_peers"] == connected
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(7)
+
+
+@pytest.mark.parametrize("pool", ["pool", "another-pool"])
+def test_overlap_is_warned_about_only_in_the_own_pool(
+    cxl_controller: tuple[P2PController, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    pool: str,
+) -> None:
+    """A server never borrows from another pool, so overlaps there are not its
+    concern; one in its own pool is reported once, not at every poll."""
+    controller, _ = cxl_controller
+    log = MagicMock()
+    monkeypatch.setattr(p2p_controller, "logger", log)
+    controller._http_client = client = MagicMock()
+    listed = [_entry("self", "")]
+    for name in ("a", "b"):
+        slab = DevDaxSlab(pool, 200, 100, 10, 300, name)
+        listed.append({**_entry(name, ""), "metadata": slab.to_metadata()})
+    client.get.return_value = _instances_response(listed)
+    for _poll in range(2):
+        controller._poll_cycle()
+    assert log.warning.call_count == (2 if pool == "pool" else 0)
+
+
+def test_cxl_hit_outside_the_slab_is_a_miss_and_its_lock_is_released(
+    cxl_controller: tuple[P2PController, MagicMock],
+) -> None:
+    """Peers map only the slab; a locked object outside it answers as a miss
+    and is unlocked at once instead of waiting for the read TTL."""
+    controller, ctx = cxl_controller
+    keys = [_make_key(0), _make_key(1)]
+    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(2, 2)])
+    inside = MagicMock(data_ptr=1010, shm_offset=10, shm_byte_length=10)
+    outside = MagicMock(data_ptr=5000, shm_offset=10, shm_byte_length=10)
+    ctx.storage_manager.unsafe_read.return_value = (keys, [inside, outside])
+
+    addresses = controller.p2p_query_lookup_results(task_id)
+
+    assert addresses == [TransferChannelAddress(offset=10, size=10), _INVALID]
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        [keys[1]], l1_owners={keys[1]: 3}
+    )

@@ -57,6 +57,7 @@ from lmcache.v1.multiprocess.http_auth import (
     HTTPAuthenticationMiddleware,
 )
 from lmcache.v1.multiprocess.http_reconfigure import ReconfigureInstanceMiddleware
+from lmcache.v1.multiprocess.modules.p2p_controller import own_cxl_slab
 from lmcache.v1.multiprocess.mp_runtime_plugin_launcher import (
     MPRuntimePluginLauncher,
 )
@@ -210,6 +211,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         # Canonical id resolved by run_cache_server above; shared with
         # the OTel service.instance.id so membership matches metrics/traces.
+        slab = own_cxl_slab(mp_config.p2p_config, engine.storage_manager)
         coordinator_registration_task = asyncio.create_task(
             keep_registered(
                 coordinator_client,
@@ -222,6 +224,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
                 chunk_size=engine.context.default_chunk_size,
+                metadata=slab.to_metadata() if slab else None,
             )
         )
     # Optionally emit cache events: to the coordinator, to an events-level
@@ -312,9 +315,12 @@ def run_http_server(
             raise ValueError(
                 "P2P requires a coordinator for peer discovery: set "
                 "--coordinator-url (or LMCACHE_COORDINATOR_URL) when "
-                "--p2p-advertise-url is set."
+                "P2P is enabled."
             )
-        if not l1_exposes_single_memory_region(storage_manager_config):
+        if (
+            mp_config.p2p_config.load_mode == "l1"
+            and not l1_exposes_single_memory_region(storage_manager_config)
+        ):
             raise ValueError(
                 "P2P requires a single L1 memory region the transfer channel "
                 "can register; it is incompatible with GDS L1 (--gds-l1-path) "

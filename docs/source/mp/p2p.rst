@@ -59,7 +59,9 @@ Requirements
 * **A single, contiguous L1 region.** The transfer channel registers the whole
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+  server refuses to start in those configurations. The exception is
+  ``--p2p-load-mode cxl``, which needs a Device-DAX L1 and none of the RDMA
+  setup: see :ref:`p2p-cxl-borrowing`.
 * **The same model name on every vLLM instance.** The model name is part of
   every cache key, so vLLM instances share KV only when they report the same
   model name.
@@ -124,6 +126,44 @@ heartbeat interval doubles as the peer-discovery poll interval. See
    alignment lets the transfer channel issue bigger, better-aligned RDMA reads
    and noticeably improves transfer performance. The default (4 KB) is fine for
    non-P2P deployments.
+
+.. _p2p-cxl-borrowing:
+
+CXL borrowing (experimental)
+----------------------------
+
+When several hosts attach one CXL memory pool, ``--p2p-load-mode cxl`` lets a
+server read a peer's KV in place instead of copying it over the network. Each
+server's L1 is its own slab of the pool; the borrower maps the owner's slab
+and copies from it straight into GPU memory, using none of its own L1.
+
+.. code-block:: bash
+
+   lmcache server ... --coordinator-url http://coord:9300 \
+     --l1-devdax-path /dev/dax0.0 --l1-size-gb 64 --l1-devdax-offset-gb 0 \
+     --l1-align-bytes 2097152 --no-l1-use-lazy --shm-name "" \
+     --p2p-load-mode cxl --p2p-cxl-pool-id pool0
+
+Give every server the same device and pool id, and its own range: the next
+server uses ``--l1-devdax-offset-gb 64``. Servers of a pool find each other
+through the coordinator, without ``--p2p-advertise-url``.
+
+* ``--enable-p2p-write`` is refused, and ``--l1-read-ttl-seconds`` must be
+  above 5.
+* ``--p2p-advertise-url`` is refused too: no transfer channel listens.
+* Servers whose ranges overlap are not borrowed from, by any server, and log a
+  warning. An owner that crashed and restarts also overlaps its old
+  registration, until the coordinator drops it (``--instance-timeout``).
+* After an owner restarts, a chunk borrowed before the restart may already be
+  overwritten until the borrower's next coordinator poll, which ends those
+  borrows.
+* Do not pin ``--p2p-rpc-port`` unless a firewall or port mapping needs it.
+  Peer calls do not name the owner's process, so until that poll a borrower
+  can reach a restarted owner on the same port and release a lock another
+  reader holds. If the owner also restarted with another
+  ``--l1-devdax-offset-gb``, it can read the wrong bytes.
+* Run with ``--disable-grpc-metrics``: the gRPC metrics plugin
+  (``grpcio-observability`` 1.86.1) can deadlock a busy server.
 
 Transfer engine backends
 ------------------------
