@@ -15,8 +15,8 @@ import threading
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.lmcache_native import Bitmap
     from lmcache.v1.distributed.api import (
+        GroupedObjectKeys,
         KeyListPage,
         MemoryLayoutDesc,
         MemoryTags,
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from lmcache.v1.memory_management import MemoryObj
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -259,6 +260,11 @@ class L2AdapterInterface(ABC):
         Submit a lookup and lock task to look up and lock a batch of objects
         by the given keys.
 
+        Deprecated in favour of the 2D pair
+        (:meth:`submit_lookup_and_lock_2d_task` /
+        :meth:`query_lookup_and_lock_2d_result`); the prefetch controller no
+        longer calls it; adapters keep implementing it; frozen as is.
+
         Args:
             keys (list[ObjectKey]): the list of keys to be looked up and locked.
             group_layout_descs (dict[int, MemoryLayoutDesc]): maps
@@ -281,6 +287,11 @@ class L2AdapterInterface(ABC):
         For a single task id, this function will ONLY return a non-None value ONCE.
         (Which means this function is not idempotent)
 
+        Deprecated in favour of the 2D pair
+        (:meth:`submit_lookup_and_lock_2d_task` /
+        :meth:`query_lookup_and_lock_2d_result`); the prefetch controller no
+        longer calls it; adapters keep implementing it; frozen as is.
+
         Args:
             task_id (L2TaskId): the task id of the lookup and lock task.
 
@@ -290,6 +301,105 @@ class L2AdapterInterface(ABC):
             None is returned when the lookup and lock task is not completed.
         """
         pass
+
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        """
+        Submit a task that looks up and locks the objects of a request, given
+        as the request's rows.
+
+        Non-blocking: the task completes asynchronously and signals the
+        lookup-and-lock event fd. Thread-safe. Called by the prefetch loop
+        only.
+
+        Args:
+            key_groups (list[GroupedObjectKeys]): the rows of the request, as
+                they are. Each row carries its own memory layout.
+            skip (list[Bitmap] | None): parallel to ``key_groups``, one bitmap
+                per row; bit ``i`` of a row's bitmap refers to that row's
+                ``keys[i]``. A set bit means the caller does not need that
+                cell. ``None`` means skip nothing. This is a hint: the
+                adapter may still look up and lock a skipped cell.
+
+        Returns:
+            L2TaskId: the task id, to pass to
+            :meth:`query_lookup_and_lock_2d_result`.
+
+        Note:
+            The default implementation ignores ``skip`` and submits every
+            key, in row order, through :meth:`submit_lookup_and_lock_task`.
+        """
+        keys = [key for row in key_groups for key in row.keys]
+        group_layout_descs = {
+            row.object_group_id: row.layout_desc for row in key_groups
+        }
+        return self.submit_lookup_and_lock_task(keys, group_layout_descs)
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        """
+        Query, without blocking, the result of a task submitted with
+        :meth:`submit_lookup_and_lock_2d_task`.
+
+        For a single task id, this function returns a non-None value only
+        once. Thread-safe.
+
+        The result is the truth about locks: a set bit always means this
+        adapter holds a lock on that cell, also when the cell was marked in
+        ``skip``. The caller must release every set bit it does not load
+        from, with :meth:`submit_unlock`.
+
+        Args:
+            task_id (L2TaskId): the task id returned by
+                :meth:`submit_lookup_and_lock_2d_task`.
+            key_groups (list[GroupedObjectKeys] | None): TRANSITIONAL, will be
+                removed in the future. Must be the same rows the task was
+                submitted with. The prefetch controller always passes it. It
+                exists only so that the default implementation, which keeps
+                no per-task state, can cut the flat result into rows. An
+                adapter that overrides the 2D pair must not rely on it.
+
+        Returns:
+            list[Bitmap] | None: one bitmap per submitted row, in row order;
+            bit ``i`` of a row's bitmap refers to that row's ``keys[i]``,
+            skipped cells included. 1 means found and locked, 0 means not.
+            None is returned when the task is not completed.
+
+        Raises:
+            ValueError: in the default implementation, if ``key_groups`` is
+                None, or if the adapter's flat result does not have one bit
+                per key of ``key_groups``.
+        """
+        if key_groups is None:
+            raise ValueError(
+                "query_lookup_and_lock_2d_result: the default implementation "
+                "needs key_groups to cut the flat result into rows"
+            )
+        flat_result = self.query_lookup_and_lock_result(task_id)
+        if flat_result is None:
+            return None
+        row_lengths = [len(row.keys) for row in key_groups]
+        if len(flat_result) != sum(row_lengths):
+            raise ValueError(
+                f"Lookup result has {len(flat_result)} bits, but key_groups "
+                f"has {sum(row_lengths)} keys"
+            )
+        rows = [Bitmap(length) for length in row_lengths]
+        row_idx = 0
+        row_start = 0
+        # Set bits come in ascending order, so the row cursor only advances.
+        for idx in flat_result.get_indices_list():
+            while idx >= row_start + row_lengths[row_idx]:
+                row_start += row_lengths[row_idx]
+                row_idx += 1
+            rows[row_idx].set(idx - row_start)
+        return rows
 
     @abstractmethod
     def submit_unlock(
