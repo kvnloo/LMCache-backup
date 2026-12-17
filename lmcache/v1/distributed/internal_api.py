@@ -12,6 +12,7 @@ import enum
 # First Party
 from lmcache.v1.distributed.api import (
     L1BackendType,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryTags,
     ObjectKey,
@@ -259,7 +260,7 @@ class L1ManagerInterface(Protocol):
     """
 
     @property
-    def l1_manager_id(self) -> int:
+    def l1_manager_id(self) -> L1ManagerId:
         """Process-local identity, also the owner tag on memory objects."""
         ...
 

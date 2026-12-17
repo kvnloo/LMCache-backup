@@ -33,6 +33,7 @@ from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FetchingPolicy,
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryResidency,
     MemoryTags,
     ObjectKey,
@@ -826,7 +827,7 @@ class PrefetchController(StorageControllerInterface):
 
     def abandon_prefetch_request(
         self, request_id: PrefetchRequestId
-    ) -> dict[ObjectKey, int]:
+    ) -> dict[ObjectKey, L1ManagerId]:
         """
         Give up a prefetch request whose result nobody will retrieve.
 
