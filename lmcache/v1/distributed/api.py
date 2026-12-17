@@ -7,7 +7,7 @@ Could be implemented by native code in the future
 """
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
@@ -691,8 +691,44 @@ class PrefetchTaskSpec:
         held_bytes: L1 bytes the caller's lookup already holds read-locked
             from an earlier leg. They are not counted against this request,
             since they stay locked until it has run.
+        on_lookup_finished: Called once, as soon as the lookup phase of the
+            request is finished, with one argument: one bitmap per key group,
+            in ``key_groups`` order, where a set bit means that object key
+            was found (in an allowed L1 manager or an allowed L2 adapter).
+            ``None`` reports nothing.
+        on_prefetch_finished: Called once, as soon as the prefetch phase is
+            finished and the result can be queried, with two arguments: one
+            bitmap per key group, in ``key_groups`` order, where a set bit
+            means that object is now in L1 (``PrefetchResult.hit_cells``);
+            and the L1 owners mapping (``PrefetchResult.l1_owners``), each
+            key the request holds read-locked to the id of the L1 manager
+            holding it, empty under ``NO_LOCK``. ``None`` reports nothing.
 
     Note:
+        The completion callbacks run on the prefetch controller's thread.
+        They must not block and must not call back into the StorageManager
+        in a way that waits on the prefetch controller (adding or removing
+        an L2 adapter, closing). Until a callback returns, the controller
+        serves no other request, and ``query_prefetch_status`` and
+        ``abandon_prefetch_task`` calls from other threads wait.
+
+        A request served from L1 alone at submission (an empty
+        ``allowed_l2_memory_tags``, or no L2 adapter attached) runs on the
+        thread that calls ``submit_prefetch_task``: both callbacks then run
+        on that thread, before ``submit_prefetch_task`` returns its handle.
+        A caller must tolerate both threads.
+
+        No callback is called once ``abandon_prefetch_task`` has returned
+        for the task, nor for a task still in progress when the
+        StorageManager closes. A request the controller gives up on after an
+        internal error is reported as a miss: each callback not called yet
+        is called with all-zero bitmaps and no owners. An exception raised
+        by a callback is logged and does not affect the request or the
+        controller.
+
+        The callbacks are not recorded in traces: a replayed request has
+        none.
+
         Every key group holds the same number of keys (``group_size``). The
         groups may be listed in any order; the prefetch result is reported
         per group, in the same order as ``key_groups``.
@@ -709,6 +745,10 @@ class PrefetchTaskSpec:
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     priority: PrefetchPriority = PrefetchPriority.NORMAL
     held_bytes: int = 0
+    on_lookup_finished: Callable[[list["Bitmap"]], None] | None = None
+    on_prefetch_finished: (
+        Callable[[list["Bitmap"], dict[ObjectKey, int]], None] | None
+    ) = None
 
     def __post_init__(self) -> None:
         if not self.key_groups:
