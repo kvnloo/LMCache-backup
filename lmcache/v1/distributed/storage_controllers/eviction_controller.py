@@ -38,22 +38,22 @@ class EvictionController(StorageControllerInterface):
     Abstract base class for eviction controllers.
 
     Provides the shared eviction loop structure: background thread and stop
-    flag. Subclasses implement eviction_loop and execute_eviction_action
+    flag. Subclasses implement _eviction_loop and _execute_eviction_action
     for their specific tier (L1 or L2).
     """
 
     def __init__(self):
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
-            target=self.eviction_loop,
+            target=self._eviction_loop,
             daemon=True,
         )
 
-    def start(self):
+    def start(self) -> None:
         logger.info("Starting %s...", self.__class__.__name__)
         self._thread.start()
 
-    def stop(self):
+    def stop(self) -> None:
         self._stop_flag.set()
         self._thread.join()
 
@@ -67,7 +67,7 @@ class EvictionController(StorageControllerInterface):
         pass
 
     @abstractmethod
-    def eviction_loop(self):
+    def _eviction_loop(self) -> None:
         """Run the eviction loop.
 
         The child class needs to override this function to implement
@@ -76,7 +76,7 @@ class EvictionController(StorageControllerInterface):
         pass
 
     @abstractmethod
-    def execute_eviction_action(self, action: EvictionAction):
+    def _execute_eviction_action(self, action: EvictionAction) -> None:
         """Execute a single eviction action.
 
         The child class needs to override this function to implement
@@ -157,7 +157,7 @@ class L1EvictionController(EvictionController):
             pct,
         )
 
-    def eviction_loop(self):
+    def _eviction_loop(self) -> None:
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
@@ -185,10 +185,10 @@ class L1EvictionController(EvictionController):
                 key_eligible_filter=self._l1_manager.is_key_evictable,
             )
             for action in actions:
-                self.execute_eviction_action(action)
+                self._execute_eviction_action(action)
             self._publish_triggered(usage, watermark)
 
-    def execute_eviction_action(self, action: EvictionAction):
+    def _execute_eviction_action(self, action: EvictionAction) -> None:
         if action.destination == EvictionDestination.DISCARD:
             self._l1_manager.delete(action.keys)
         else:
@@ -245,11 +245,11 @@ class L2EvictionController(StorageControllerInterface):
             daemon=True,
         )
 
-    def start(self):
+    def start(self) -> None:
         logger.info("Starting %s...", self.__class__.__name__)
         self._thread.start()
 
-    def stop(self):
+    def stop(self) -> None:
         self._stop_flag.set()
         self._thread.join()
 
