@@ -128,7 +128,7 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
 
         inner_cls = get_l2_adapter_config_class(inner_type)
         inner_config = inner_cls.from_dict(inner)
-        inner_config.shared = bool(inner.get("shared", False))
+        inner_config.shared = cls._parse_shared(inner)
         inner_config.eviction_config = cls._parse_eviction_config(inner)
         inner_config.persist_config = cls._parse_persist_config(inner)
         inner_config.serde_config = cls._parse_serde_config(inner)
