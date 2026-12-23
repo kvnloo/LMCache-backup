@@ -41,7 +41,7 @@ storage layer ──► EventBus ──► CacheEventSubscriber ──► CacheE
   counted in `dropped_events`, and its `seq` numbers leave a gap that marks
   the coordinator view stale. Its capacity declaration is still re-sent
   until it gets through, because nothing else repeats it. The queue holds
-  16,384 entries (about 40 seconds at 400 events per second); a full queue
+  16,384 entries (filled in about 40 seconds at 400 per second); a full queue
   or closed sink drops the new flush, counts its entries, and raises
   `CacheEventPublishError`. `close` tries each queued flush a last time
   and returns within `2 * timeout + 1.0` seconds, dropping flushes not
@@ -96,8 +96,8 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
   the same identity; that is intentional (extra batch headers, never
   reordering).
 - **`seq` is consumed even when delivery fails.** A flush that `publish`
-  refuses, or that the sink gives up on after its retries, drops
-  the drained list (bounding memory while the coordinator is down) but
+  refuses, or that the sink gives up on after its retries, loses its
+  placements (bounding memory while the coordinator is down) but
   keeps the `seq` numbers it assigned. The directory sees a gap and
   sets `gap_detected` for the instance when a later batch arrives — the
   honest signal that events were lost. Replay can reconcile the gap only
