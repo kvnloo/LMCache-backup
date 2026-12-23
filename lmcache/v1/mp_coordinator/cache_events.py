@@ -5,21 +5,22 @@ A :class:`CacheEventSubscriber` on the observability event bus turns the
 storage layer's L1/L2 key events (plus the store path's token-binding
 events) into ordered :class:`CacheEventBatch`
 lists and delivers them through a :class:`CacheEventSink` — the
-transport seam (direct HTTP or Kafka). Mapping, batching,
-and delivery all run on the bus's drain thread; there is no dedicated
-emission thread or task. See
-``docs/design/v1/mp_coordinator/cache_events.md``.
+transport seam (direct HTTP or Kafka). Mapping and batching run on the
+bus's drain thread; delivery runs asynchronously on the sink's own
+sender thread (a dedicated daemon thread for HTTP, the producer thread
+for Kafka). See ``docs/design/v1/mp_coordinator/cache_events.md``.
 """
 
 # Standard
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 import functools
 import math
+import threading
 import time
 
 # Third Party
@@ -54,6 +55,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULT_FLUSH_INTERVAL = 1.0
+
+# Max queued flushes retained by HttpCacheEventSink while the coordinator
+# is slow or unreachable. Beyond this cap, new flushes are dropped immediately
+# so memory stays bounded and the EventBus drain thread never blocks.
+_HTTP_MAX_QUEUED_FLUSHES = 16
 
 # Seconds closing the Kafka sink waits for queued records.
 _KAFKA_SHUTDOWN_FLUSH_TIMEOUT = 10.0
@@ -109,15 +115,20 @@ class CacheEventSink(ABC):
 
 
 class HttpCacheEventSink(CacheEventSink):
-    """Sink that POSTs batches to the coordinator's ``/events``.
+    """Sink that POSTs batches to the coordinator's ``/events`` asynchronously.
 
-    Owns a synchronous HTTP client: publishing happens on the event
-    bus's drain thread, so the request timeout bounds how long a flush
-    can stall event dispatch.
+    :meth:`publish` enqueues flushes onto a bounded FIFO queue drained by a
+    single daemon sender thread, so a slow or unresponsive coordinator never
+    stalls the event bus's drain thread. Order is preserved across flushes.
+    When the queue is full or the sink is closed, :meth:`publish` drops the
+    incoming batches, counts their entries in :attr:`dropped_events`, and
+    raises :class:`CacheEventPublishError`.
 
     Args:
         coordinator_url: Coordinator base URL.
         timeout: Per-request timeout in seconds.
+        api_key_files: MP server key files, used to authenticate to the
+            coordinator.
     """
 
     def __init__(
@@ -132,22 +143,149 @@ class HttpCacheEventSink(CacheEventSink):
         )
 
         self._base_url = coordinator_url.rstrip("/")
+        self._timeout = timeout
         self._client = httpx.Client(
             timeout=timeout,
             headers=request_client_auth_headers(api_key_files),
         )
+        self._cond = threading.Condition()
+        self._queue: deque[list[CacheEventBatch]] = deque()
         self._dropped_events = 0
+        self._closed = False
+        self._stop_deadline = 0.0
+        self._sender_exited = False
+        self._close_client_on_exit = False
+        self._thread: threading.Thread | None = None
 
     def publish(self, batches: list[CacheEventBatch]) -> None:
-        """Deliver ``batches`` via one ``POST /events`` request.
+        """Enqueue ``batches`` for ordered ``POST /events`` delivery.
 
         Args:
             batches: The batches to deliver.
 
         Raises:
-            CacheEventPublishError: If the request failed or returned
-                a non-2xx status.
+            CacheEventPublishError: If the sink is already closed, its
+                bounded queue is full, or starting the sender thread fails.
         """
+        with self._cond:
+            if self._closed:
+                self._dropped_events += _entry_count(batches)
+                raise CacheEventPublishError(
+                    f"HTTP cache-event sink for {self._base_url} is closed; "
+                    f"dropping {len(batches)} cache-event batches"
+                )
+            if len(self._queue) >= _HTTP_MAX_QUEUED_FLUSHES:
+                self._dropped_events += _entry_count(batches)
+                raise CacheEventPublishError(
+                    f"HTTP cache-event queue full ({_HTTP_MAX_QUEUED_FLUSHES} "
+                    f"flushes) for {self._base_url}; dropping {len(batches)} "
+                    "cache-event batches"
+                )
+            queued = list(batches)
+            self._queue.append(queued)
+            if self._thread is None:
+                thread = threading.Thread(
+                    target=self._send_loop,
+                    daemon=True,
+                    name="HttpCacheEventSink",
+                )
+                try:
+                    thread.start()
+                except RuntimeError as e:
+                    self._queue.pop()
+                    self._dropped_events += _entry_count(queued)
+                    raise CacheEventPublishError(
+                        f"failed to start HTTP cache-event sender thread for "
+                        f"{self._base_url}: {e}"
+                    ) from e
+                self._thread = thread
+            self._cond.notify()
+
+    @property
+    def dropped_events(self) -> int:
+        """Return the entries of every dropped or failed batch so far."""
+        with self._cond:
+            return self._dropped_events
+
+    def close(self) -> None:
+        """Stop accepting flushes, drain queued ones, and close the client.
+
+        The shutdown deadline (``timeout`` seconds from ``close``) is checked
+        between requests, so a request already in flight may finish after it.
+        Joins the sender thread for at most ``2 * timeout + 1.0`` seconds; if
+        it is still alive then, closing the HTTP client is deferred until the
+        sender thread exits.
+        """
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop_deadline = time.monotonic() + self._timeout
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is not None:
+            thread.join(timeout=self._timeout * 2 + 1.0)
+            if thread.is_alive():
+                with self._cond:
+                    if not self._sender_exited:
+                        self._close_client_on_exit = True
+                        logger.warning(
+                            "HttpCacheEventSink sender thread for %s did not "
+                            "exit before shutdown join timeout; deferring HTTP "
+                            "client close until thread exit",
+                            self._base_url,
+                        )
+                        return
+        self._client.close()
+
+    def _send_loop(self) -> None:
+        """Drain queued flushes in FIFO order until closed and finished."""
+        close_client = False
+        try:
+            while True:
+                with self._cond:
+                    while not self._queue and not self._closed:
+                        self._cond.wait()
+                    if not self._queue:
+                        return
+                    if self._closed and time.monotonic() >= self._stop_deadline:
+                        remaining_batches = [
+                            batch for queued in self._queue for batch in queued
+                        ]
+                        self._queue.clear()
+                        remaining_entries = _entry_count(remaining_batches)
+                        self._dropped_events += remaining_entries
+                        logger.warning(
+                            "Dropped %d queued HTTP cache-event batch(es) "
+                            "(%d entries) for %s at shutdown after %.2fs "
+                            "deadline",
+                            len(remaining_batches),
+                            remaining_entries,
+                            self._base_url,
+                            self._timeout,
+                        )
+                        return
+                    batches = self._queue.popleft()
+                try:
+                    self._post(batches)
+                except Exception:
+                    with self._cond:
+                        self._dropped_events += _entry_count(batches)
+                    logger.exception(
+                        "Unexpected error publishing %d cache-event batches "
+                        "to %s; dropping flush and continuing",
+                        len(batches),
+                        self._base_url,
+                    )
+        finally:
+            with self._cond:
+                self._sender_exited = True
+                close_client = self._close_client_on_exit
+            if close_client:
+                self._client.close()
+
+    def _post(self, batches: list[CacheEventBatch]) -> None:
+        """POST one flush's batches, counting and logging HTTP failures."""
         body = CacheEventsRequest(batches=batches)
         try:
             resp = self._client.post(
@@ -158,20 +296,14 @@ class HttpCacheEventSink(CacheEventSink):
         except httpx.HTTPError as e:
             # A timed-out request the coordinator still applied is counted
             # too: the sink cannot tell, so this is an upper bound.
-            self._dropped_events += _entry_count(batches)
-            raise CacheEventPublishError(
-                f"failed to publish {len(batches)} cache-event batches to "
-                f"{self._base_url}: {e}"
-            ) from e
-
-    @property
-    def dropped_events(self) -> int:
-        """Return the entries of every batch in a failed request so far."""
-        return self._dropped_events
-
-    def close(self) -> None:
-        """Close the HTTP client."""
-        self._client.close()
+            with self._cond:
+                self._dropped_events += _entry_count(batches)
+            logger.warning(
+                "Failed to publish %d cache-event batches to %s: %s",
+                len(batches),
+                self._base_url,
+                e,
+            )
 
 
 class KafkaCacheEventSink(CacheEventSink):
@@ -798,10 +930,13 @@ class CacheEventSubscriber(EventSubscriber):
 
     def _flush_if_due(self) -> None:
         """Flush once ``flush_interval`` has elapsed since the last flush."""
-        now = time.monotonic()
-        if now - self._last_flush >= self._flush_interval:
-            self._last_flush = now
-            self.flush()
+        if time.monotonic() - self._last_flush >= self._flush_interval:
+            try:
+                self.flush()
+            finally:
+                # Stamp after the flush finishes (even on unexpected error) so
+                # a slow or raising sink cannot re-flush every subsequent event.
+                self._last_flush = time.monotonic()
 
 
 def create_cache_event_sink(

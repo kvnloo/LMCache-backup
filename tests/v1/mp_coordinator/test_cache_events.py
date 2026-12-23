@@ -8,7 +8,10 @@ app."""
 from dataclasses import asdict
 from unittest.mock import MagicMock
 import asyncio
+import json
+import socket
 import threading
+import time
 
 # Third Party
 import httpx
@@ -44,7 +47,12 @@ from lmcache.v1.mp_coordinator.cache_events import (
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.mp_observability.event_bus import (
+    EventBus,
+    EventBusConfig,
+    EventCallback,
+    EventSubscriber,
+)
 from lmcache.v1.mp_observability.trace.reader import TraceReader
 from lmcache.v1.mp_observability.trace.recorder import EventsTraceRecorder
 from lmcache.v1.multiprocess.config import (
@@ -789,7 +797,7 @@ def test_http_sink_feeds_the_directory_end_to_end():
             metadata={"keys": [_key(2)], "backend": "fs"},
         ),
     )
-    subscriber.flush()
+    subscriber.shutdown()
 
     async def _verify() -> None:
         async with httpx.AsyncClient(
@@ -853,7 +861,7 @@ def test_token_bindings_feed_the_key_directory_end_to_end():
             metadata={"keys": [_key(1), _key(2)], "sizes": [100, 200], "backend": "fs"},
         ),
     )
-    subscriber.flush()
+    subscriber.shutdown()
 
     key_directory = app.state.ctx.views.get(KeyDirectory)
     assert key_directory.get_token_ids([_key(1).chunk_hash, _key(2).chunk_hash]) == [
@@ -867,7 +875,7 @@ def test_token_bindings_feed_the_key_directory_end_to_end():
     assert (first.old_st, second.old_st) == (0, 256)
 
 
-def test_http_sink_raises_publish_error_on_http_failure():
+def test_http_sink_drops_and_counts_on_http_failure():
     sink = HttpCacheEventSink("http://127.0.0.1:1")  # nothing listens here
     batch = CacheEventBatch(
         instance_id="node-a",
@@ -878,9 +886,10 @@ def test_http_sink_raises_publish_error_on_http_failure():
         backend="fs",
         entries=[_entry(1, 100)],
     )
-    with pytest.raises(CacheEventPublishError):
-        sink.publish([batch])
+    # Delivery runs on the sender thread so publish returns without blocking.
+    sink.publish([batch])
     sink.close()
+    assert sink.dropped_events == 1
 
 
 def test_http_sink_counts_every_entry_of_a_failed_request_as_dropped():
@@ -899,8 +908,7 @@ def test_http_sink_counts_every_entry_of_a_failed_request_as_dropped():
     ]
     assert sink.dropped_events == 0
 
-    with pytest.raises(CacheEventPublishError):
-        sink.publish(batches)
+    sink.publish(batches)
     sink.close()
 
     assert sink.dropped_events == 3
@@ -911,6 +919,320 @@ def test_multi_sink_reports_the_drops_of_every_sink():
     first.dropped, second.dropped = 2, 5
 
     assert MultiCacheEventSink([first, second]).dropped_events == 7
+
+
+class _CountingSubscriber(EventSubscriber):
+    """Subscriber that counts received ``L2_KEYS_STORED`` events."""
+
+    def __init__(self, target: int) -> None:
+        self._target = target
+        self.count = 0
+        self.done = threading.Event()
+
+    def get_subscriptions(self) -> dict[EventType, EventCallback]:
+        return {EventType.L2_KEYS_STORED: self._on_store}
+
+    def _on_store(self, event: Event) -> None:
+        self.count += 1
+        if self.count >= self._target:
+            self.done.set()
+
+
+class _BlockingTransport(httpx.BaseTransport):
+    """Transport that blocks the first request until released."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        return httpx.Response(status_code=200, json={"applied": 1})
+
+
+def test_unresponsive_coordinator_does_not_stall_event_bus():
+    """A coordinator that accepts TCP connections without answering must
+    not stall unrelated subscribers on the EventBus drain thread."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(64)
+    port = listener.getsockname()[1]
+    stop_accept = threading.Event()
+    accepted_event = threading.Event()
+    accepted_lock = threading.Lock()
+    accepted: list[socket.socket] = []
+
+    def _accept_loop() -> None:
+        listener.settimeout(0.05)
+        while not stop_accept.is_set():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with accepted_lock:
+                accepted.append(conn)
+            accepted_event.set()
+
+    accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+    accept_thread.start()
+
+    total_events = 2000
+    sink = HttpCacheEventSink(f"http://127.0.0.1:{port}", timeout=2.0)
+    counter = _CountingSubscriber(total_events)
+    bus = EventBus(EventBusConfig(enabled=True))
+    bus.register_subscriber(_subscriber(sink, flush_interval=0.0))
+    bus.register_subscriber(counter)
+    bus.start()
+    try:
+        store_event = Event(
+            event_type=EventType.L2_KEYS_STORED,
+            metadata={"keys": [_key(1)], "sizes": [100], "backend": "fs"},
+        )
+        bus.publish(store_event)
+        assert accepted_event.wait(timeout=2.0), "sink never connected to coordinator"
+        started = time.monotonic()
+        for _ in range(total_events - 1):
+            bus.publish(store_event)
+        assert counter.done.wait(timeout=1.0), (
+            f"other subscriber only saw {counter.count}/{total_events} events"
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert bus.dropped_events_count() == 0
+    finally:
+        stop_accept.set()
+        accept_thread.join(timeout=2.0)
+        with accepted_lock:
+            to_close = list(accepted)
+            accepted.clear()
+        for conn in to_close:
+            conn.close()
+        listener.close()
+        close_start = time.monotonic()
+        bus.stop()
+        close_elapsed = time.monotonic() - close_start
+
+    assert close_elapsed < 5.0
+    assert sink.dropped_events > 0
+
+
+def test_slow_sync_flush_does_not_immediately_reflush_next_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a flush that takes longer than ``flush_interval``, the very
+    next event must wait another full interval before flushing again."""
+    now = 100.0
+    monkeypatch.setattr(cache_events.time, "monotonic", lambda: now)
+
+    class _ClockAdvancingSink(_RecordingSink):
+        def publish(self, batches: list[CacheEventBatch]) -> None:
+            nonlocal now
+            now += 0.08
+            super().publish(batches)
+
+    sink = _ClockAdvancingSink()
+    subscriber = _subscriber(sink, flush_interval=0.05)
+    store_event = Event(
+        event_type=EventType.L2_KEYS_STORED,
+        metadata={"keys": [_key(1)], "sizes": [100], "backend": "fs"},
+    )
+    now += 0.06
+    _dispatch(subscriber, store_event)
+    assert len(sink.published) == 1
+
+    # Zero simulated time has passed since flush #1 finished.
+    _dispatch(subscriber, store_event)
+    assert len(sink.published) == 1
+
+    now += 0.06
+    _dispatch(subscriber, store_event)
+    assert len(sink.published) == 2
+
+
+def test_http_sink_raises_and_drops_when_queue_is_full():
+    """Once the bounded queue is full, ``publish`` drops the new flush,
+    increments ``dropped_events``, and raises ``CacheEventPublishError``."""
+    transport = _BlockingTransport()
+    sink = HttpCacheEventSink("http://coordinator", timeout=2.0)
+    sink._client = httpx.Client(  # noqa: SLF001 — test-only transport swap
+        transport=transport, base_url="http://coordinator"
+    )
+
+    def _batch(seq: int) -> CacheEventBatch:
+        return CacheEventBatch(
+            instance_id="node-a",
+            incarnation=1,
+            seq=seq,
+            event_type=CacheEventType.STORE,
+            tier=Tier.L2,
+            backend="fs",
+            entries=[_entry(1, 100), _entry(2, 200)],
+        )
+
+    try:
+        sink.publish([_batch(1)])
+        assert transport.entered.wait(timeout=2.0)
+        raised = False
+        for seq in range(2, 102):
+            try:
+                sink.publish([_batch(seq)])
+            except CacheEventPublishError:
+                raised = True
+                break
+        assert raised
+        assert sink.dropped_events == 2
+    finally:
+        transport.release.set()
+        sink.close()
+
+
+def test_http_sink_raises_and_drops_after_close():
+    """Publishing after ``close`` drops the entries and raises
+    ``CacheEventPublishError``."""
+    sink = HttpCacheEventSink("http://127.0.0.1:1")
+    sink.close()
+    batch = CacheEventBatch(
+        instance_id="node-a",
+        incarnation=1,
+        seq=1,
+        event_type=CacheEventType.STORE,
+        tier=Tier.L2,
+        backend="fs",
+        entries=[_entry(1, 100), _entry(2, 200)],
+    )
+    with pytest.raises(CacheEventPublishError):
+        sink.publish([batch])
+    assert sink.dropped_events == 2
+
+
+def test_http_sink_close_before_publish_and_double_close_are_idempotent():
+    """Closing a sink that never sent anything or closing twice succeeds."""
+    sink = HttpCacheEventSink("http://127.0.0.1:1")
+    sink.close()
+    sink.close()
+    assert sink.dropped_events == 0
+
+
+def test_http_sink_preserves_fifo_order_across_queued_flushes():
+    """Queued flushes are delivered in strict FIFO seq order."""
+    seqs: list[int] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _OrderedTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode())
+            seq = payload["batches"][0]["seq"]
+            seqs.append(seq)
+            if seq == 1:
+                entered.set()
+                release.wait(timeout=5.0)
+            return httpx.Response(status_code=200, json={"applied": 1})
+
+    sink = HttpCacheEventSink("http://coordinator", timeout=2.0)
+    sink._client = httpx.Client(  # noqa: SLF001 — test-only transport swap
+        transport=_OrderedTransport(), base_url="http://coordinator"
+    )
+
+    def _batch(seq: int) -> CacheEventBatch:
+        return CacheEventBatch(
+            instance_id="node-a",
+            incarnation=1,
+            seq=seq,
+            event_type=CacheEventType.STORE,
+            tier=Tier.L2,
+            backend="fs",
+            entries=[_entry(1, 100)],
+        )
+
+    try:
+        sink.publish([_batch(1)])
+        assert entered.wait(timeout=2.0)
+        for seq in (2, 3, 4, 5):
+            sink.publish([_batch(seq)])
+    finally:
+        release.set()
+        sink.close()
+
+    assert seqs == [1, 2, 3, 4, 5]
+    assert sink.dropped_events == 0
+
+
+def test_http_sink_close_drops_queued_flushes_past_deadline():
+    """When shutdown passes ``timeout``, queued flushes are dropped and
+    counted in ``dropped_events``."""
+    transport = _BlockingTransport()
+    sink = HttpCacheEventSink("http://coordinator", timeout=0.05)
+    sink._client = httpx.Client(  # noqa: SLF001 — test-only transport swap
+        transport=transport, base_url="http://coordinator"
+    )
+
+    def _batch(seq: int) -> CacheEventBatch:
+        return CacheEventBatch(
+            instance_id="node-a",
+            incarnation=1,
+            seq=seq,
+            event_type=CacheEventType.STORE,
+            tier=Tier.L2,
+            backend="fs",
+            entries=[_entry(1, 100), _entry(2, 200)],
+        )
+
+    sink.publish([_batch(1)])
+    assert transport.entered.wait(timeout=2.0)
+    sink.publish([_batch(2)])
+    sink.publish([_batch(3)])
+
+    def _release_later() -> None:
+        time.sleep(0.15)
+        transport.release.set()
+
+    releaser = threading.Thread(target=_release_later, daemon=True)
+    releaser.start()
+    sink.close()
+    releaser.join(timeout=2.0)
+
+    assert sink.dropped_events == 4
+
+
+def test_http_sink_survives_unexpected_exception_in_post():
+    """A non-``HTTPError`` exception drops only that flush; the sender
+    thread keeps delivering subsequent flushes."""
+    delivered: list[int] = []
+
+    class _FlakyTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seq = json.loads(request.content.decode())["batches"][0]["seq"]
+            if seq == 1:
+                raise RuntimeError("boom")
+            delivered.append(seq)
+            return httpx.Response(status_code=200, json={"applied": 1})
+
+    sink = HttpCacheEventSink("http://coordinator", timeout=2.0)
+    sink._client = httpx.Client(  # noqa: SLF001 — test-only transport swap
+        transport=_FlakyTransport(), base_url="http://coordinator"
+    )
+
+    def _batch(seq: int) -> CacheEventBatch:
+        return CacheEventBatch(
+            instance_id="node-a",
+            incarnation=1,
+            seq=seq,
+            event_type=CacheEventType.STORE,
+            tier=Tier.L2,
+            backend="fs",
+            entries=[_entry(1, 100)],
+        )
+
+    sink.publish([_batch(1)])
+    sink.publish([_batch(2)])
+    sink.close()
+
+    assert delivered == [2]
+    assert sink.dropped_events == 1
 
 
 # -- Capacity declarations ----------------------------------------------------
