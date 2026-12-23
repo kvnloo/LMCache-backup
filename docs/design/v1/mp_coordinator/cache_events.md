@@ -34,14 +34,15 @@ storage layer ──► EventBus ──► CacheEventSubscriber ──► CacheE
   single daemon sender thread reading a bounded FIFO queue (16 flushes
   max). `publish` does not wait for the coordinator, so a slow or
   unresponsive coordinator never stalls the event bus's drain thread.
-  HTTP failures are logged and counted in `dropped_events`; a full queue
+  A flush that gets no answer or a 5xx is re-sent every second, before
+  any later flush, for up to 30 seconds; the gate discards the `seq`
+  numbers an earlier attempt already applied. A 4xx is final. A flush
+  given up on is logged and counted in `dropped_events`, and its `seq`
+  numbers leave a gap that marks the coordinator view stale. A full queue
   or closed sink drops the new flush, counts its entries, and raises
-  `CacheEventPublishError`. `close` stops accepting flushes and checks a
-  `timeout`-second drain deadline between requests (joining for at most
-  `2 * timeout + 1.0` seconds), dropping anything left past the
-  deadline. Retrying is safe; the current subscriber drops a failed
-  drained list, consumes its sequence numbers, and leaves a gap that
-  marks the coordinator view stale.
+  `CacheEventPublishError`. `close` tries each queued flush a last time
+  and returns within `2 * timeout + 1.0` seconds, dropping flushes not
+  started within `timeout`.
 - **`TraceCacheEventSink`** appends each batch, in wire form, to an
   `events`-level trace file (`lmcache server --trace-level events`); it
   needs no coordinator. **`MultiCacheEventSink`** fans one flush out to
@@ -241,13 +242,13 @@ so HTTP-only deployments never load it.
   rate-limited warning), so the gate cannot detect the loss. A durable
   transport also cannot replay an event that never reached its producer;
   a local spool is separate future work.
-- **A capacity declaration dropped after an async sink queued it is not
-  re-sent.** The subscriber restores a capacity declaration only when
-  `publish` raises. When the HTTP sender thread fails or drops a queued
-  flush at shutdown, or when the Kafka producer drops a record after
-  enqueue, the coordinator lacks that instance's capacity until the next
-  declaration (e.g., on `SM_CAPACITY_CHANGED` or heartbeat `404`
-  re-registration).
+- **A capacity declaration an async sink gives up on is not re-sent.** The
+  subscriber restores a declaration only when `publish` raises. When the
+  HTTP sink gives up on a queued flush (30 seconds of failures, or a 4xx)
+  or the Kafka producer drops a record later, the coordinator lacks that
+  instance's capacity until the next declaration. An outage longer than
+  `instance_timeout` (default 30 seconds) causes one, because the server
+  re-registers.
 - **The flush pump is coupled to the eviction loop's tick** — decouple
   it (e.g. a bus-owned periodic hook) so tail freshness does not depend
   on that loop's cadence.
