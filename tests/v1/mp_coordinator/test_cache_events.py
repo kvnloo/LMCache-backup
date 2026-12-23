@@ -778,7 +778,7 @@ class _SyncASGITransport(httpx.BaseTransport):
 
 def test_http_sink_feeds_the_directory_end_to_end():
     """Subscriber events -> emitter -> HTTP sink -> coordinator app ->
-    directory lookup, all with the synchronous sink."""
+    directory lookup."""
     config = MPCoordinatorConfig(health_check_interval=0.0, eviction_check_interval=0.0)
     asgi = httpx.ASGITransport(app=create_app(config))
 
@@ -833,7 +833,7 @@ def test_http_sink_feeds_the_directory_end_to_end():
 
 def test_token_bindings_feed_the_key_directory_end_to_end():
     """Token-binding event + store events -> emitter -> HTTP sink ->
-    coordinator app -> key directory bindings, with the synchronous sink."""
+    coordinator app -> key directory bindings."""
     config = MPCoordinatorConfig(
         health_check_interval=0.0,
         eviction_check_interval=0.0,
@@ -1115,9 +1115,12 @@ def test_slow_sync_flush_does_not_immediately_reflush_next_event(
     assert len(sink.published) == 2
 
 
-def test_http_sink_raises_and_drops_when_queue_is_full():
+def test_http_sink_raises_and_drops_when_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Once the bounded queue is full, ``publish`` drops the new flush,
     increments ``dropped_events``, and raises ``CacheEventPublishError``."""
+    monkeypatch.setattr(cache_events, "_HTTP_MAX_QUEUED_ENTRIES", 10)
     release = threading.Event()
 
     def _block(seq: int) -> int:
@@ -1138,6 +1141,26 @@ def test_http_sink_raises_and_drops_when_queue_is_full():
     # Everything accepted before the drop still goes out.
     assert coordinator.delivered_seqs() == list(range(1, seq))
     assert sink.dropped_events == 2
+
+
+def test_http_sink_queues_many_small_flushes_during_a_stall():
+    """The queue is bounded by entries, so a short flush interval does not
+    shorten the stall it absorbs."""
+    release = threading.Event()
+
+    def _block(seq: int) -> int:
+        release.wait(timeout=5.0)
+        return 200
+
+    with _Coordinator(_block) as coordinator:
+        sink = HttpCacheEventSink(coordinator.url)
+        for seq in range(1, 101):
+            sink.publish([_store_batch(seq)])
+        release.set()
+        sink.close()
+
+    assert coordinator.delivered_seqs() == list(range(1, 101))
+    assert sink.dropped_events == 0
 
 
 def test_http_sink_raises_and_drops_after_close():
@@ -1223,6 +1246,22 @@ def test_http_sink_close_drops_queued_flushes_past_deadline():
 
     assert len(attempted) < 10
     assert sink.dropped_events == 20
+
+
+def test_http_sink_close_does_not_wait_out_the_retry_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``close`` wakes a sender that is waiting to retry."""
+    monkeypatch.setattr(cache_events, "_HTTP_RETRY_INTERVAL", 30.0)
+    with _Coordinator(lambda seq: 503) as coordinator:
+        sink = HttpCacheEventSink(coordinator.url)
+        sink.publish([_store_batch(1)])
+        assert _wait_until(lambda: len(coordinator.received) == 1)
+        started = time.monotonic()
+        sink.close()
+        assert time.monotonic() - started < 2.0
+
+    assert sink.dropped_events == 2
 
 
 def test_http_sink_survives_a_flush_it_cannot_encode():
@@ -1372,6 +1411,39 @@ def test_a_declaration_survives_a_transient_coordinator_error(
 
     status, batches = coordinator.received[-1]
     assert (status, batches[0]["event_type"]) == (200, CacheEventType.CONFIG.value)
+
+
+@pytest.mark.parametrize("failure", [503, 422], ids=["outage", "rejected"])
+def test_a_declaration_outlives_the_flush_that_carried_it(
+    failure: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing else repeats the declaration: the server re-registers only if
+    # the coordinator timed it out.
+    monkeypatch.setattr(cache_events, "_HTTP_RETRY_INTERVAL", 0.02)
+    monkeypatch.setattr(cache_events, "_HTTP_RETRY_WINDOW", 0.1)
+    recovered = threading.Event()
+
+    with _Coordinator(lambda seq: 200 if recovered.is_set() else failure) as server:
+        sink = HttpCacheEventSink(server.url)
+        subscriber = _subscriber(sink)
+        _dispatch(
+            subscriber,
+            _capacity_event(
+                _snapshot(ModuleMemoryCapacity(Tier.L1, "dram", 8 * (1 << 30), False))
+            ),
+            Event(
+                event_type=EventType.L1_WRITE_FINISHED,
+                metadata={"keys": [_key(1)], "meta": [_meta(100)]},
+            ),
+        )
+        subscriber.flush()
+        assert _wait_until(lambda: sink.dropped_events == 1)
+        recovered.set()
+        # Only the declaration is left; the store was dropped with the flush.
+        assert _wait_until(lambda: server.delivered_seqs() == [1])
+        subscriber.shutdown()
+
+    assert sink.dropped_events == 1
 
 
 # -- maybe_create_cache_event_subscriber ---------------------------------------------

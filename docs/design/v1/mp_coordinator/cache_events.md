@@ -31,16 +31,17 @@ storage layer ──► EventBus ──► CacheEventSubscriber ──► CacheE
   ordering.
 - **`HttpCacheEventSink`** — the first sink: one
   `POST /events` per flush, batches in list order, delivered from a
-  single daemon sender thread reading a bounded FIFO queue (16 flushes
-  max). `publish` does not wait for the coordinator, so a slow or
-  unresponsive coordinator never stalls the event bus's drain thread.
-  A flush that gets no answer or a 5xx is re-sent every second, before
-  any later flush, for up to 30 seconds; the gate discards the `seq`
-  numbers an earlier attempt already applied. A 4xx is final. A flush
-  given up on is logged and counted in `dropped_events`, and its `seq`
-  numbers leave a gap that marks the coordinator view stale. The queue is
-  bounded in flushes, so the stall it absorbs scales with the flush
-  interval: about 16 seconds at the default 1 second. A full queue
+  single daemon sender thread reading a bounded FIFO queue. `publish` does
+  not wait for the coordinator, so a slow or unresponsive coordinator never
+  stalls the event bus's drain thread.
+  A flush that gets no answer or a 5xx is re-sent one second after each
+  failure, before any later flush, for up to 30 seconds; the gate discards
+  the `seq` numbers an earlier attempt already applied. Any other error
+  answer is final. The entries of a flush given up on are logged and
+  counted in `dropped_events`, and its `seq` numbers leave a gap that marks
+  the coordinator view stale. Its capacity declaration is still re-sent
+  until it gets through, because nothing else repeats it. The queue holds
+  16,384 entries (about 40 seconds at 400 events per second); a full queue
   or closed sink drops the new flush, counts its entries, and raises
   `CacheEventPublishError`. `close` tries each queued flush a last time
   and returns within `2 * timeout + 1.0` seconds, dropping flushes not
@@ -109,8 +110,9 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
   carries `dropped_events`: the cumulative number of entries this
   incarnation's sink failed to deliver (a refused or undelivered Kafka
   record, an HTTP flush given up on), read from `CacheEventSink.dropped_events`
-  when the batch is built. A loss is therefore reported by the next batch
-  that gets through. An HTTP flush given up on after a timeout may
+  when the batch is built. A loss is therefore reported by the first batch
+  built after it; flushes already queued carry the older count, and the
+  `seq` gap flags the loss before then. An HTTP flush given up on after a timeout may
   have been applied and is counted too, so the number is an upper bound. The field is
   optional on the wire (default `0`), so older emitters and trace files
   still parse.
@@ -246,13 +248,10 @@ so HTTP-only deployments never load it.
   rate-limited warning), so the gate cannot detect the loss. A durable
   transport also cannot replay an event that never reached its producer;
   a local spool is separate future work.
-- **A capacity declaration an async sink gives up on is not re-sent.** The
-  subscriber restores a declaration only when `publish` raises. When the
-  HTTP sink gives up on a queued flush (30 seconds of failures, or a 4xx)
-  or the Kafka producer drops a record later, the coordinator lacks that
-  instance's capacity until the next declaration. An outage longer than
-  `instance_timeout` (default 30 seconds) causes one, because the server
-  re-registers.
+- **A capacity declaration the Kafka producer drops later is not re-sent.**
+  The subscriber restores a declaration only when `publish` raises, and the
+  Kafka sink does not repeat one it queued. The coordinator then lacks that
+  instance's capacity until the next declaration.
 - **The flush pump is coupled to the eviction loop's tick** — decouple
   it (e.g. a bus-owned periodic hook) so tail freshness does not depend
   on that loop's cadence.
