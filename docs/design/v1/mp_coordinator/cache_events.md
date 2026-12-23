@@ -38,7 +38,9 @@ storage layer ──► EventBus ──► CacheEventSubscriber ──► CacheE
   any later flush, for up to 30 seconds; the gate discards the `seq`
   numbers an earlier attempt already applied. A 4xx is final. A flush
   given up on is logged and counted in `dropped_events`, and its `seq`
-  numbers leave a gap that marks the coordinator view stale. A full queue
+  numbers leave a gap that marks the coordinator view stale. The queue is
+  bounded in flushes, so the stall it absorbs scales with the flush
+  interval: about 16 seconds at the default 1 second. A full queue
   or closed sink drops the new flush, counts its entries, and raises
   `CacheEventPublishError`. `close` tries each queued flush a last time
   and returns within `2 * timeout + 1.0` seconds, dropping flushes not
@@ -92,22 +94,24 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
   Alternating identities therefore produce multiple pending batches of
   the same identity; that is intentional (extra batch headers, never
   reordering).
-- **`seq` is consumed even when publish fails.** A failed flush drops
+- **`seq` is consumed even when delivery fails.** A flush that `publish`
+  refuses, or that the sink gives up on after its retries, drops
   the drained list (bounding memory while the coordinator is down) but
   keeps the `seq` numbers it assigned. The directory sees a gap and
   sets `gap_detected` for the instance when a later batch arrives — the
   honest signal that events were lost. Replay can reconcile the gap only
   if a durable transport retained the failed batch; HTTP did not.
-  Reusing the seqs instead would hide partial-delivery ambiguity (an
+  An HTTP retry re-sends the same batches under the same seqs. Giving
+  those seqs to different batches instead would hide partial-delivery ambiguity (an
   HTTP timeout after the coordinator applied the batch).
 - **`dropped_events` says how much was lost.** A `seq` numbers a batch,
   so a gap shows that something was lost, not how much. Every batch also
   carries `dropped_events`: the cumulative number of entries this
   incarnation's sink failed to deliver (a refused or undelivered Kafka
-  record, a failed HTTP post), read from `CacheEventSink.dropped_events`
+  record, an HTTP flush given up on), read from `CacheEventSink.dropped_events`
   when the batch is built. A loss is therefore reported by the next batch
-  that gets through. An HTTP request that timed out after the coordinator
-  applied it is counted too, so the number is an upper bound. The field is
+  that gets through. An HTTP flush given up on after a timeout may
+  have been applied and is counted too, so the number is an upper bound. The field is
   optional on the wire (default `0`), so older emitters and trace files
   still parse.
 - **`incarnation` = server start time** (`int(time.time())` at
