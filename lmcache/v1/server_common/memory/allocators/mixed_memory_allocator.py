@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import List, Optional, Union
 import threading
 
@@ -18,6 +18,9 @@ from lmcache.v1.memory_management import (
     MemoryObj,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import resolve_device_ops
+from lmcache.v1.platform.ipc_policy import host_only_shm
+from lmcache.v1.platform.posix_shm import shm_create_readwrite, shm_munmap, shm_unlink
 from lmcache.v1.server_common.memory.allocators.buffer_allocator import BufferAllocator
 from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
@@ -30,7 +33,7 @@ import lmcache.v1.memory_management as memory_management
 
 class MixedMemoryAllocator(MemoryAllocatorInterface):
     """
-    Allocates (1) memory in the pre-allocated pinned memory.
+    Allocates (1) memory in the pre-allocated host pool.
               (2) byte_array buffer memory.
     """
 
@@ -38,7 +41,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         self, size: int, use_paging: bool = False, use_hugepages: bool = False, **kwargs
     ) -> None:
         """
-        :param int size: The size of the pinned memory in bytes.
+        :param int size: The size of the host pool in bytes.
         :param bool use_hugepages: Whether to use hugepages.
         """
 
@@ -59,18 +62,29 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
 
         self.size = size
 
-        segment_bytes = memory_management.pinned_pool_segment_bytes(size)
-        if use_paging and segment_bytes is not None:
-            # Pages are laid out back to back, so one could lie across a
-            # boundary between two host registrations.
-            raise ValueError(
-                "Paged allocation is not supported for a pinned pool that is "
-                "registered in more than one range"
+        self._shm_cleanup: ExitStack | None = None
+        if self.shm_name and host_only_shm.get() and size > 0 and not use_hugepages:
+            # No device registration boundaries apply to a plain mapping.
+            segment_bytes = None
+            with ExitStack() as cleanup:
+                ptr = shm_create_readwrite(self.shm_name, size)
+                cleanup.callback(shm_unlink, self.shm_name)
+                cleanup.callback(shm_munmap, ptr, size)
+                self.buffer = resolve_device_ops("cpu").tensor_from_ptr(
+                    ptr, (size,), torch.uint8, torch.device("cpu")
+                )
+                self._shm_cleanup = cleanup.pop_all()
+        else:
+            segment_bytes = memory_management.pinned_pool_segment_bytes(size)
+            if use_paging and segment_bytes is not None:
+                # A page must never straddle two device registrations.
+                raise ValueError(
+                    "Paged allocation is not supported for a pinned pool that is "
+                    "registered in more than one range"
+                )
+            self.buffer = memory_management._allocate_cpu_memory(
+                size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
             )
-
-        self.buffer = memory_management._allocate_cpu_memory(
-            size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
-        )
 
         self._unregistered = False
 
@@ -108,7 +122,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         allocator_type: Optional[str] = None,
     ) -> Optional[MemoryObj]:
-        """Allocate one object from the mixed pinned/buffer allocator.
+        """Allocate one object from the mixed host/buffer allocator.
 
         Args:
             shapes: Logical tensor shape or shapes to allocate.
@@ -149,7 +163,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         allocator_type: Optional[str] = None,
     ) -> Optional[List[MemoryObj]]:
-        """Allocate multiple objects from the mixed pinned/buffer allocator.
+        """Allocate multiple objects from the mixed host/buffer allocator.
 
         Args:
             shapes: Logical tensor shape or shapes for each allocation.
@@ -258,8 +272,12 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             return self.pin_allocator.memcheck()
 
     def close(self) -> None:
-        """Release the owned pinned CPU arena."""
+        """Release the host arena, synchronizing only device-accessible pools."""
         if not self._unregistered:
+            if self._shm_cleanup is not None:
+                self._shm_cleanup.close()
+                self._unregistered = True
+                return
             if torch_dev.is_available():
                 torch_dev.synchronize()
             if self.buffer.numel() == 0:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned-DRAM L1 manager."""
+"""Host DRAM L1 manager."""
 
 # First Party
 from lmcache.v1.distributed.api import (
@@ -14,10 +14,10 @@ from lmcache.v1.distributed.memory_manager import L1MemoryManager
 
 
 class DramL1Manager(BaseL1Manager):
-    """L1 manager backed by a pinned host-DRAM pool.
+    """L1 manager backed by a host DRAM pool.
 
-    The default medium: a single registerable buffer, so every L2 adapter
-    and transfer channel can register it.
+    L2 adapters and transfer channels can register its buffer. A shared
+    pool needs device registration only in processes that perform DMA.
     """
 
     def __init__(self, config: L1ManagerConfig) -> None:
